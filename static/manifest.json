@@ -1,0 +1,17 @@
+{
+  "name": "MTracker — Personal Finance",
+  "short_name": "MTracker",
+  "description": "Private, multi-account personal finance manager with AI assistant and MCP.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

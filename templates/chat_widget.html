@@ -40,9 +40,9 @@
     bottom: 5rem;
     right: 1.25rem;
     z-index: 9999;
-    width: 380px;
+    width: 390px;
     max-width: calc(100vw - 2rem);
-    height: 520px;
+    height: 540px;
     max-height: calc(100vh - 8rem);
     background: var(--card-bg, #f8fafc);
     border: 1px solid var(--border-color, #e2e8f0);
@@ -81,17 +81,16 @@
 .cw-header-left .avatar svg { width: 14px; height: 14px; color: #2563eb; }
 .cw-header-left h2 { font-size: .8125rem; font-weight: 700; color: var(--text-color); }
 .dark .cw-header-left h2 { color: #f1f5f9; }
-.cw-header-left p { font-size: .625rem; color: #94a3b8; }
 .cw-header-actions { display: flex; gap: .25rem; }
-.cw-header-actions button {
+.cw-header-actions button, .cw-header-actions a {
     background: none; border: none; cursor: pointer;
     color: #94a3b8; padding: .25rem; border-radius: .375rem;
     display: flex; align-items: center; justify-content: center;
     transition: all .15s;
 }
-.cw-header-actions button:hover { background: #00000010; color: #475569; }
-.dark .cw-header-actions button:hover { background: #ffffff10; color: #cbd5e1; }
-.cw-header-actions button svg { width: 16px; height: 16px; }
+.cw-header-actions button:hover, .cw-header-actions a:hover { background: #00000010; color: #475569; }
+.dark .cw-header-actions button:hover, .dark .cw-header-actions a:hover { background: #ffffff10; color: #cbd5e1; }
+.cw-header-actions svg { width: 16px; height: 16px; }
 
 .cw-body {
     flex: 1;
@@ -121,16 +120,42 @@
     border-radius: .75rem .75rem .75rem .125rem;
     font-size: .8125rem;
 }
-.dark .cw-msg.agent { background: #1e293b; border-color: #334155; color: #f1f5f9; }
+.dark .cw-msg.agent { background: #0f172a; border-color: #334155; color: #f1f5f9; }
 
 .cw-msg.agent .markdown p { margin: .15em 0; }
 .cw-msg.agent .markdown ul, .cw-msg.agent .markdown ol { padding-left: 1rem; margin: .15em 0; }
 .cw-msg.agent .markdown code { background: #1e293b; color: #e2e8f0; padding: .0625rem .25rem; border-radius: .1875rem; font-size: .75rem; }
-.dark .cw-msg.agent .markdown code { background: #0f172a; color: #cbd5e1; }
+.dark .cw-msg.agent .markdown code { background: #1e293b; color: #cbd5e1; }
 .cw-msg.agent .markdown pre { background: #1e293b; border-radius: .25rem; padding: .375rem .5rem; overflow-x: auto; margin: .25rem 0; }
-.dark .cw-msg.agent .markdown pre { background: #0f172a; }
 .cw-msg.agent .markdown pre code { background: none; padding: 0; }
 .cw-msg.agent .markdown strong { font-weight: 600; }
+
+.cw-status-pill {
+    font-size: .7rem;
+    color: #3b82f6;
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    margin-bottom: .25rem;
+}
+.cw-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .375rem;
+    margin-top: .25rem;
+}
+.cw-chip {
+    font-size: .72rem;
+    padding: .3rem .6rem;
+    border-radius: 9999px;
+    border: 1px solid var(--border-color, #cbd5e1);
+    background: transparent;
+    color: var(--text-color, #334155);
+    cursor: pointer;
+    transition: all .15s;
+}
+.dark .cw-chip { border-color: #334155; color: #cbd5e1; }
+.cw-chip:hover { border-color: #2563eb; color: #2563eb; background: rgba(37,99,235,.06); }
 
 .cw-footer {
     padding: .5rem .625rem .625rem;
@@ -163,22 +188,6 @@
 .cw-footer button[type=submit]:not(:disabled):hover { background: #1d4ed8; }
 .cw-footer button[type=submit] svg { width: 16px; height: 16px; }
 .cw-footer .badge { font-size: 9px; color: #94a3b8; text-align: center; margin-top: .25rem; }
-
-.cw-typing { align-self: flex-start; display: none; }
-.cw-typing.show { display: flex; }
-.cw-typing .b {
-    background: var(--card, #fff); border: 1px solid var(--border, #e2e8f0);
-    padding: .375rem .625rem; border-radius: .75rem;
-}
-.dark .cw-typing .b { background: #1e293b; border-color: #334155; }
-.cw-typing .dots { display: flex; gap: 3px; align-items: center; }
-.cw-typing .dots span {
-    width: 5px; height: 5px; border-radius: 50%; background: #94a3b8;
-    animation: cwblink 1.4s infinite both;
-}
-.cw-typing .dots span:nth-child(1) { animation-delay: -.32s }
-.cw-typing .dots span:nth-child(2) { animation-delay: -.16s }
-@keyframes cwblink { 0%,100%{opacity:.4} 50%{opacity:1} }
 </style>
 
 <button class="cw-btn" id="cwBtn" onclick="cwToggle()" title="AI Assistant">
@@ -193,28 +202,31 @@
             <div class="avatar"><i data-lucide="bot"></i></div>
             <div>
                 <h2>AI Assistant</h2>
-                <span class="text-[9px] text-slate-400">DiffusionGemma 26B</span>
+                <span class="text-[9px] text-slate-400">Live MCP · Streaming</span>
             </div>
         </div>
         <div class="cw-header-actions">
-            <button onclick="cwClear()" title="Clear"><i data-lucide="trash-2"></i></button>
+            <a href="/chat" title="Open full-page chat"><i data-lucide="maximize-2"></i></a>
+            <button onclick="cwClear()" title="Clear history"><i data-lucide="trash-2"></i></button>
             <button onclick="cwClose()" title="Close"><i data-lucide="x"></i></button>
         </div>
     </div>
     <div class="cw-body" id="cwBody">
         <div class="cw-msg agent">
-            <div class="markdown">Hello! I'm your MTracker assistant. Ask me anything!</div>
+            <div class="markdown">Hello! I'm your MTracker assistant. Ask me about your balances, expenses, or budgets!</div>
+            <div class="cw-chips" id="cwStarterChips">
+                <button type="button" class="cw-chip" onclick="cwQuickAsk('Summarize my finances this month')">Summarize this month</button>
+                <button type="button" class="cw-chip" onclick="cwQuickAsk('What are my current account balances?')">Account balances</button>
+                <button type="button" class="cw-chip" onclick="cwQuickAsk('List my active debts and remaining amounts')">Active debts</button>
+            </div>
         </div>
-    </div>
-    <div class="cw-typing" id="cwTyping">
-        <div class="b"><div class="dots"><span></span><span></span><span></span></div></div>
     </div>
     <div class="cw-footer">
         <form id="cwForm" onsubmit="return cwSend(event)">
             <input type="text" id="cwInput" placeholder="Ask me anything..." autocomplete="off">
             <button type="submit" id="cwSendBtn" disabled><i data-lucide="send"></i></button>
         </form>
-        <div class="badge">AI-generated · Verify independently</div>
+        <div class="badge">AI-generated · Auto-syncs dashboard on changes</div>
     </div>
 </div>
 
@@ -224,21 +236,68 @@
     const cwInput = document.getElementById('cwInput');
     const cwForm = document.getElementById('cwForm');
     const cwSendBtn = document.getElementById('cwSendBtn');
-    const cwTyping = document.getElementById('cwTyping');
     const cwPanel = document.getElementById('cwPanel');
     const cwOverlay = document.getElementById('cwOverlay');
-    const cwBtn = document.getElementById('cwBtn');
-    const cwModel = null;
+    let cwHistoryLoaded = false;
+    let cwSending = false;
+
+    function cwAppendBubble(role, text) {
+        const div = document.createElement('div');
+        div.className = 'cw-msg ' + role;
+        if (role === 'agent') {
+            div.innerHTML = '<div class="markdown">' + DOMPurify.sanitize(marked.parse(text || '')) + '</div>';
+        } else {
+            div.textContent = text;
+        }
+        cwBody.appendChild(div);
+        cwBody.scrollTop = cwBody.scrollHeight;
+        return div;
+    }
+
+    function cwResetWelcome() {
+        cwBody.innerHTML =
+            '<div class="cw-msg agent">' +
+            '<div class="markdown">Hello! I\'m your MTracker assistant. Ask me about your balances, expenses, or budgets!</div>' +
+            '<div class="cw-chips" id="cwStarterChips">' +
+            '<button type="button" class="cw-chip" onclick="cwQuickAsk(\'Summarize my finances this month\')">Summarize this month</button>' +
+            '<button type="button" class="cw-chip" onclick="cwQuickAsk(\'What are my current account balances?\')">Account balances</button>' +
+            '<button type="button" class="cw-chip" onclick="cwQuickAsk(\'List my active debts and remaining amounts\')">Active debts</button>' +
+            '</div></div>';
+    }
+
+    async function cwLoadHistory() {
+        if (cwHistoryLoaded) return;
+        cwHistoryLoaded = true;
+        try {
+            const res = await fetch('/api/chat/history');
+            if (!res.ok) return;
+            const data = await res.json();
+            const msgs = Array.isArray(data.messages) ? data.messages : [];
+            if (msgs.length > 0) {
+                cwBody.innerHTML = '';
+                msgs.forEach(m => cwAppendBubble(m.role === 'user' ? 'user' : 'agent', m.content));
+            }
+        } catch {}
+    }
 
     function cwToggle() {
         cwPanel.classList.toggle('open');
         cwOverlay.classList.toggle('open');
-        if (cwPanel.classList.contains('open')) setTimeout(() => cwInput.focus(), 250);
+        if (cwPanel.classList.contains('open')) {
+            cwLoadHistory();
+            setTimeout(() => cwInput.focus(), 250);
+        }
     }
     function cwClose() { cwPanel.classList.remove('open'); cwOverlay.classList.remove('open'); }
 
+    function cwQuickAsk(prompt) {
+        cwInput.value = prompt;
+        cwSendBtn.disabled = false;
+        cwForm.dispatchEvent(new Event('submit'));
+    }
+
     cwInput.addEventListener('input', function() {
-        cwSendBtn.disabled = this.value.trim().length === 0;
+        cwSendBtn.disabled = cwSending || this.value.trim().length === 0;
     });
     cwInput.addEventListener('keydown', function(e) {
         if (e.key === 'Enter') { e.preventDefault(); cwForm.dispatchEvent(new Event('submit')); }
@@ -248,46 +307,99 @@
     async function cwSend(e) {
         e.preventDefault();
         const msg = cwInput.value.trim();
-        if (!msg) return false;
+        if (!msg || cwSending) return false;
+        cwSending = true;
         cwInput.value = ''; cwSendBtn.disabled = true;
 
-        const userDiv = document.createElement('div');
-        userDiv.className = 'cw-msg user';
-        userDiv.textContent = msg;
-        cwBody.appendChild(userDiv);
+        const chips = document.getElementById('cwStarterChips');
+        if (chips) chips.remove();
+
+        cwAppendBubble('user', msg);
+
+        const agentDiv = document.createElement('div');
+        agentDiv.className = 'cw-msg agent';
+        const statusEl = document.createElement('div');
+        statusEl.className = 'cw-status-pill';
+        statusEl.textContent = 'Thinking…';
+        const mdEl = document.createElement('div');
+        mdEl.className = 'markdown';
+        agentDiv.appendChild(statusEl);
+        agentDiv.appendChild(mdEl);
+        cwBody.appendChild(agentDiv);
         cwBody.scrollTop = cwBody.scrollHeight;
 
-        cwTyping.classList.add('show');
-        cwBody.scrollTop = cwBody.scrollHeight;
+        let accumulated = '';
+        let mutated = false;
 
         try {
             const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
-            const res = await fetch('/api/chat', {
+            const res = await fetch('/api/chat/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
-                body: JSON.stringify({ message: msg })
+                body: JSON.stringify({ message: msg, model: localStorage.getItem('chat_model') || '' })
             });
-            const data = await res.json();
-            cwTyping.classList.remove('show');
 
-            const agentDiv = document.createElement('div');
-            agentDiv.className = 'cw-msg agent';
-            agentDiv.innerHTML = '<div class="markdown">' + DOMPurify.sanitize(marked.parse(data.error || data.reply || '')) + '</div>';
-            cwBody.appendChild(agentDiv);
+            if (!res.ok || !res.body) {
+                throw new Error('HTTP ' + res.status);
+            }
+
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const frames = buffer.split('\n\n');
+                buffer = frames.pop();
+                for (const frame of frames) {
+                    const line = frame.split('\n').find(l => l.startsWith('data: '));
+                    if (!line) continue;
+                    let ev;
+                    try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+                    if (ev.type === 'status' || ev.type === 'tool') {
+                        statusEl.textContent = ev.message || ('Using ' + (ev.name || 'tool') + '…');
+                    } else if (ev.type === 'delta') {
+                        statusEl.style.display = 'none';
+                        accumulated += (ev.text || '');
+                        mdEl.innerHTML = DOMPurify.sanitize(marked.parse(accumulated));
+                        cwBody.scrollTop = cwBody.scrollHeight;
+                    } else if (ev.type === 'done') {
+                        statusEl.remove();
+                        const finalText = ev.reply || accumulated;
+                        mdEl.innerHTML = DOMPurify.sanitize(marked.parse(finalText));
+                        if (ev.mutated) mutated = true;
+                    } else if (ev.type === 'error') {
+                        statusEl.remove();
+                        mdEl.textContent = 'Error: ' + (ev.error || 'Request failed');
+                    }
+                }
+            }
+            if (mutated) {
+                window.dispatchEvent(new CustomEvent('mtracker:data-mutated'));
+            }
         } catch {
-            cwTyping.classList.remove('show');
-            const errDiv = document.createElement('div');
-            errDiv.className = 'cw-msg agent';
-            errDiv.textContent = 'Error: Could not reach the assistant.';
-            cwBody.appendChild(errDiv);
+            statusEl.remove();
+            mdEl.textContent = 'Error: Could not reach the assistant.';
+        } finally {
+            cwSending = false;
+            cwSendBtn.disabled = cwInput.value.trim().length === 0;
+            cwBody.scrollTop = cwBody.scrollHeight;
         }
-        cwBody.scrollTop = cwBody.scrollHeight;
         return false;
     }
 
-    function cwClear() {
-        if (!confirm('Clear conversation?')) return;
-        cwBody.innerHTML = '<div class="cw-msg agent"><div class="markdown">Hello! I\'m your MTracker assistant. Ask me anything!</div></div>';
+    async function cwClear() {
+        if (!confirm('Clear conversation history?')) return;
+        const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+        try {
+            await fetch('/api/chat/history', {
+                method: 'DELETE',
+                headers: { 'X-CSRFToken': csrfToken }
+            });
+        } catch {}
+        cwResetWelcome();
     }
 
     document.addEventListener('keydown', function(e) {

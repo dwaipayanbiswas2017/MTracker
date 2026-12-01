@@ -50,10 +50,8 @@
         .bub.agent .markdown th, .bub.agent .markdown td { border: 1px solid var(--border); padding: .375rem .5rem; text-align: left; }
         .bub.agent .markdown th { background: #1e293b10; font-weight: 600; }
         .bub.agent .markdown blockquote { border-left: 3px solid #2563eb; padding-left: .625rem; margin: .375rem 0; color: #64748b; }
-        @keyframes blink { 0%,100%{opacity:.4} 50%{opacity:1} }
-        .typing span { display: inline-block; width: 6px; height: 6px; background: #94a3b8; border-radius: 50%; animation: blink 1.4s infinite both; }
-        .typing span:nth-child(1) { animation-delay: -.32s }
-        .typing span:nth-child(2) { animation-delay: -.16s }
+        .chip-btn { font-size: .75rem; padding: .35rem .75rem; border-radius: 9999px; border: 1px solid var(--border); transition: all .15s; cursor: pointer; }
+        .chip-btn:hover { border-color: #2563eb; color: #2563eb; background: rgba(37,99,235,.06); }
         #chatInput { resize: none; scrollbar-width: thin; }
     </style>
 </head>
@@ -66,7 +64,7 @@
             <div class="w-8 h-8 rounded-lg bg-blue-500/15 flex items-center justify-center shrink-0"><i data-lucide="bot" class="w-4.5 h-4.5 text-blue-500"></i></div>
             <div class="min-w-0">
                 <h1 class="text-sm font-bold tracking-tight truncate">AI <span class="text-blue-500">Assistant</span></h1>
-                <select id="modelSelect" class="text-[10px] text-slate-400 bg-transparent border-0 p-0 m-0 outline-none cursor-pointer hover:text-blue-500 transition-colors truncate max-w-[180px] appearance-none" style="background: none;">
+                <select id="modelSelect" class="text-[10px] text-slate-400 bg-transparent border-0 p-0 m-0 outline-none cursor-pointer hover:text-blue-500 transition-colors truncate max-w-[200px] appearance-none" style="background: none;">
                     <option value="">Loading...</option>
                 </select>
             </div>
@@ -80,26 +78,7 @@
     </div>
 
     <!-- Messages -->
-    <div id="chatMessages" class="flex-1 overflow-y-auto px-4 md:px-6 py-3 space-y-3">
-        <div class="flex justify-start">
-            <div class="bub agent p-3.5 flex items-start gap-2.5">
-                <div class="w-6 h-6 rounded-full bg-blue-500/15 flex items-center justify-center shrink-0 mt-0.5"><i data-lucide="bot" class="w-3.5 h-3.5 text-blue-500"></i></div>
-                <div class="min-w-0">
-                    <p class="text-[10px] font-semibold text-blue-500 uppercase tracking-wider mb-0.5">Assistant</p>
-                    <div class="markdown text-sm">Hello! I'm your MTracker financial assistant. Ask me anything about finance, budgeting, or expense tracking!</div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Typing -->
-    <div id="typingIndicator" class="hidden px-4 md:px-6 pb-1">
-        <div class="flex justify-start">
-            <div class="bub agent p-3">
-                <div class="typing flex items-center gap-1"><span></span><span></span><span></span></div>
-            </div>
-        </div>
-    </div>
+    <div id="chatMessages" class="flex-1 overflow-y-auto px-4 md:px-6 py-3 space-y-3"></div>
 
     <!-- Input -->
     <div class="px-4 md:px-6 pb-3 pt-1">
@@ -107,11 +86,11 @@
             <form id="chatForm" class="flex items-end gap-2">
                 <div class="flex-1 relative">
                     <textarea id="chatInput" rows="1" placeholder="Ask me anything..." class="inp w-full pr-8 resize-none text-sm leading-relaxed py-2 min-h-[36px] max-h-[100px]"></textarea>
-                    <button type="button" onclick="document.getElementById('chatInput').value=''" class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 hidden" id="clearInputBtn"><i data-lucide="x" class="w-3.5 h-3.5"></i></button>
+                    <button type="button" onclick="document.getElementById('chatInput').value=''; toggleSend();" class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 hidden" id="clearInputBtn"><i data-lucide="x" class="w-3.5 h-3.5"></i></button>
                 </div>
                 <button type="submit" id="sendBtn" class="bg-blue-600 hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed text-white p-2.5 rounded-lg transition-all active:translate-y-0.5 shrink-0" disabled><i data-lucide="send" class="w-4 h-4"></i></button>
             </form>
-            <p class="text-[9px] text-slate-400 mt-1.5 text-center">AI-generated responses · Verify important decisions independently</p>
+            <p class="text-[9px] text-slate-400 mt-1.5 text-center">AI-generated responses · Live streaming with MCP tools · Verify important decisions independently</p>
         </div>
     </div>
 
@@ -121,11 +100,36 @@
         const chatForm = document.getElementById('chatForm');
         const chatInput = document.getElementById('chatInput');
         const sendBtn = document.getElementById('sendBtn');
-        const typingIndicator = document.getElementById('typingIndicator');
         const clearInputBtn = document.getElementById('clearInputBtn');
         const modelSelect = document.getElementById('modelSelect');
 
         let currentModel = localStorage.getItem('chat_model') || null;
+        let isSending = false;
+
+        function renderWelcome() {
+            chatMessages.innerHTML = '';
+            const w = document.createElement('div');
+            w.className = 'flex justify-start';
+            w.innerHTML = '<div class="bub agent p-3.5 flex items-start gap-2.5">' +
+                '<div class="w-6 h-6 rounded-full bg-blue-500/15 flex items-center justify-center shrink-0 mt-0.5"><i data-lucide="bot" class="w-3.5 h-3.5 text-blue-500"></i></div>' +
+                '<div class="min-w-0">' +
+                '<p class="text-[10px] font-semibold text-blue-500 uppercase tracking-wider mb-0.5">Assistant</p>' +
+                '<div class="markdown text-sm">Hello! I\'m your MTracker financial assistant. Ask me anything about your income, expenses, budgets, or debts!</div>' +
+                '<div class="flex flex-wrap gap-2 mt-2.5" id="starterChips">' +
+                '<button type="button" class="chip-btn" onclick="quickAsk(\'Give me a summary of this month\')">Summarize this month</button>' +
+                '<button type="button" class="chip-btn" onclick="quickAsk(\'What are my current account balances?\')">Account balances</button>' +
+                '<button type="button" class="chip-btn" onclick="quickAsk(\'Show my top spending categories this month\')">Top spending categories</button>' +
+                '<button type="button" class="chip-btn" onclick="quickAsk(\'List my active long-pending debts\')">Active debts</button>' +
+                '</div></div></div>';
+            chatMessages.appendChild(w);
+            lucide.createIcons();
+        }
+
+        function quickAsk(text) {
+            chatInput.value = text;
+            toggleSend();
+            chatForm.dispatchEvent(new Event('submit'));
+        }
 
         // Load models
         (async function loadModels() {
@@ -134,39 +138,52 @@
                 const data = await res.json();
                 modelSelect.innerHTML = '';
                 const saved = localStorage.getItem('chat_model');
-                data.models.forEach(m => {
+                let matched = false;
+                (data.models || []).forEach(m => {
                     const opt = document.createElement('option');
                     opt.value = m.id;
                     opt.textContent = m.label;
-                    if (m.id === saved || (!saved && m.id === data.default)) opt.selected = true;
+                    if (m.id === saved || (!saved && m.id === data.default)) {
+                        opt.selected = true;
+                        matched = true;
+                    }
                     modelSelect.appendChild(opt);
                 });
-                if (!saved) currentModel = data.default;
-                else currentModel = saved;
-            } catch { modelSelect.innerHTML = '<option>NVIDIA</option>'; }
+                currentModel = matched && saved ? saved : data.default;
+                if (!matched && modelSelect.options.length > 0) modelSelect.value = currentModel;
+            } catch { modelSelect.innerHTML = '<option value="">DiffusionGemma 26B</option>'; }
+        })();
+
+        // Load persisted history
+        (async function loadHistory() {
+            try {
+                const res = await fetch('/api/chat/history');
+                if (!res.ok) { renderWelcome(); return; }
+                const data = await res.json();
+                const msgs = Array.isArray(data.messages) ? data.messages : [];
+                if (!msgs.length) {
+                    renderWelcome();
+                } else {
+                    chatMessages.innerHTML = '';
+                    msgs.forEach(m => appendMsg(m.content, m.role === 'user' ? 'user' : 'agent'));
+                }
+            } catch {
+                renderWelcome();
+            }
+            scrollBottom();
         })();
 
         modelSelect.addEventListener('change', function() {
-            const prev = currentModel;
             currentModel = this.value;
             localStorage.setItem('chat_model', currentModel);
-            if (prev && prev !== currentModel) {
-                chatMessages.innerHTML = '';
-                const w = document.createElement('div');
-                w.className = 'flex justify-start';
-                w.innerHTML = '<div class="bub agent p-3.5 flex items-start gap-2.5">' +
-                    '<div class="w-6 h-6 rounded-full bg-blue-500/15 flex items-center justify-center shrink-0 mt-0.5"><i data-lucide="bot" class="w-3.5 h-3.5 text-blue-500"></i></div>' +
-                    '<div class="min-w-0"><p class="text-[10px] font-semibold text-blue-500 uppercase tracking-wider mb-0.5">Assistant</p>' +
-                    '<div class="markdown text-sm">Switched to **' + modelSelect.options[modelSelect.selectedIndex].text + '**. How can I help you?</div></div></div>';
-                chatMessages.appendChild(w);
-                lucide.createIcons();
-            }
+            appendMsg('Switched model to **' + modelSelect.options[modelSelect.selectedIndex].text + '**.', 'agent');
+            scrollBottom();
         });
 
         function scrollBottom() { chatMessages.scrollTop = chatMessages.scrollHeight; }
         function toggleSend() {
             const has = chatInput.value.trim().length > 0;
-            sendBtn.disabled = !has;
+            sendBtn.disabled = isSending || !has;
             clearInputBtn.classList.toggle('hidden', !has);
         }
         chatInput.addEventListener('input', toggleSend);
@@ -177,18 +194,82 @@
         chatForm.addEventListener('submit', async function(e) {
             e.preventDefault();
             const msg = chatInput.value.trim();
-            if (!msg || sendBtn.disabled) return;
-            chatInput.value = ''; toggleSend(); scrollBottom();
-            appendMsg(msg, 'user'); scrollBottom();
-            showTyping(); scrollBottom();
+            if (!msg || isSending) return;
+            isSending = true;
+            chatInput.value = ''; toggleSend();
+            const chips = document.getElementById('starterChips');
+            if (chips) chips.remove();
+
+            appendMsg(msg, 'user');
+            scrollBottom();
+
+            const wrapper = document.createElement('div');
+            wrapper.className = 'flex justify-start';
+            const inner = document.createElement('div');
+            inner.className = 'bub agent p-3.5 flex items-start gap-2.5';
+            inner.innerHTML =
+                '<div class="w-6 h-6 rounded-full bg-blue-500/15 flex items-center justify-center shrink-0 mt-0.5"><i data-lucide="bot" class="w-3.5 h-3.5 text-blue-500"></i></div>' +
+                '<div class="min-w-0">' +
+                '<p class="text-[10px] font-semibold text-blue-500 uppercase tracking-wider mb-0.5">Assistant</p>' +
+                '<p class="text-xs text-blue-500 mb-1" id="streamStatus">Thinking…</p>' +
+                '<div class="markdown text-sm" id="streamBody"></div></div>';
+            wrapper.appendChild(inner);
+            chatMessages.appendChild(wrapper);
+            lucide.createIcons();
+            scrollBottom();
+
+            const statusEl = inner.querySelector('#streamStatus');
+            const bodyEl = inner.querySelector('#streamBody');
+            let accumulated = '';
+
             try {
                 const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
-                const res = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken }, body: JSON.stringify({ message: msg, model: currentModel }) });
-                const data = await res.json();
-                hideTyping();
-                appendMsg(data.error ? 'Error: ' + data.error : data.reply, 'agent');
-            } catch { hideTyping(); appendMsg('Error: Could not reach the assistant.', 'agent'); }
-            scrollBottom();
+                const res = await fetch('/api/chat/stream', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+                    body: JSON.stringify({ message: msg, model: currentModel })
+                });
+                if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    const frames = buffer.split('\n\n');
+                    buffer = frames.pop();
+                    for (const frame of frames) {
+                        const line = frame.split('\n').find(l => l.startsWith('data: '));
+                        if (!line) continue;
+                        let ev;
+                        try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+                        if (ev.type === 'status' || ev.type === 'tool') {
+                            statusEl.textContent = ev.message || ('Using ' + (ev.name || 'tool') + '…');
+                        } else if (ev.type === 'delta') {
+                            statusEl.style.display = 'none';
+                            accumulated += (ev.text || '');
+                            bodyEl.innerHTML = DOMPurify.sanitize(marked.parse(accumulated));
+                            scrollBottom();
+                        } else if (ev.type === 'done') {
+                            statusEl.remove();
+                            bodyEl.innerHTML = DOMPurify.sanitize(marked.parse(ev.reply || accumulated));
+                        } else if (ev.type === 'error') {
+                            statusEl.remove();
+                            bodyEl.textContent = 'Error: ' + (ev.error || 'Request failed');
+                        }
+                    }
+                }
+            } catch {
+                statusEl.remove();
+                bodyEl.textContent = 'Error: Could not reach the assistant.';
+            } finally {
+                isSending = false;
+                toggleSend();
+                scrollBottom();
+            }
         });
 
         function appendMsg(text, role) {
@@ -209,20 +290,16 @@
             lucide.createIcons();
         }
 
-        function showTyping() { typingIndicator.classList.remove('hidden'); }
-        function hideTyping() { typingIndicator.classList.add('hidden'); }
-
-        function clearChat() {
-            if (!confirm('Clear conversation?')) return;
-            chatMessages.innerHTML = '';
-            const w = document.createElement('div');
-            w.className = 'flex justify-start';
-            w.innerHTML = '<div class="bub agent p-3.5 flex items-start gap-2.5">' +
-                '<div class="w-6 h-6 rounded-full bg-blue-500/15 flex items-center justify-center shrink-0 mt-0.5"><i data-lucide="bot" class="w-3.5 h-3.5 text-blue-500"></i></div>' +
-                '<div class="min-w-0"><p class="text-[10px] font-semibold text-blue-500 uppercase tracking-wider mb-0.5">Assistant</p>' +
-                '<div class="markdown text-sm">Hello! I\'m your MTracker financial assistant. Ask me anything about finance, budgeting, or expense tracking!</div></div></div>';
-            chatMessages.appendChild(w);
-            lucide.createIcons();
+        async function clearChat() {
+            if (!confirm('Clear conversation history?')) return;
+            const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+            try {
+                await fetch('/api/chat/history', {
+                    method: 'DELETE',
+                    headers: { 'X-CSRFToken': csrfToken }
+                });
+            } catch {}
+            renderWelcome();
         }
 
         const themeToggle = document.getElementById('theme-toggle');

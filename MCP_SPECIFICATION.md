@@ -76,7 +76,7 @@ Production base URL: `https://mtracker.in` (SSE stream at `https://mtracker.in/a
 
 | Scope | Allows |
 |---|---|
-| `read` | Read-only surface only: the 4 standalone reads plus the per-tool read actions — `manage_pending/list`, `manage_accounts/list`, `manage_categories/list`, `manage_debts/list`, `manage_notes/list`, `manage_months/list`, `manage_profile/get`, `manage_tokens/list`. Anything else (including missing/unknown `action`) fails closed with `"Read-only token cannot perform this action"` (standalone writes: `"Read-only token cannot perform write operations"`). |
+| `read` | Read-only surface only: the 4 standalone reads plus the per-tool read actions — `manage_pending/list`, `manage_accounts/list`, `manage_categories/list`, `manage_debts/list`, `manage_debts/history`, `manage_notes/list`, `manage_months/list`, `manage_profile/get`, `manage_tokens/list`. Anything else (including missing/unknown `action`) fails closed with `"Read-only token cannot perform this action"` (standalone writes: `"Read-only token cannot perform write operations"`). |
 | `read_write` | All 16 tools, all actions. |
 
 ## 4. Protocol
@@ -157,22 +157,25 @@ Production base URL: `https://mtracker.in` (SSE stream at `https://mtracker.in/a
 | `add` | `category_name` | Creates a category. Errors if it exists. |
 | `update` | `old_name`, `new_name` | Renames a category. |
 
-### 📉 Debts & loans — `manage_debts` (RO: `list`)
+### 📉 Debts & loans — `manage_debts` (RO: `list`, `history`)
 
 | Action | Needs | Behavior |
 |---|---|---|
 | `list` | — | Active debts with remaining balances, totals, payment status. |
+| `history` | Optional `id` | Partial payment installment ledger (filtered by debt `id` if provided). |
 | `add` | `reason`, `total_amount` | New debt/loan (`paidAmount: 0`); category/date defaulted. |
 | `update` | `id`, `reason`, `total_amount` | Full replacement (both overwritten). |
 | `delete` | `id` | Permanent removal. |
-| `pay` | `id`, `amount`, `account` (+ `month_key`, default current) | Partial payment via `sp_pay_long_pending`; creates a linked expense (no `__transfer__` marker). |
+| `pay` | `id`, `amount`, `account` (+ `month_key`, default current) | Partial payment via `sp_pay_long_pending`; creates a linked expense (blocked on closed months; no `__transfer__` marker). |
 
 ### 📅 Months — `manage_months` (RO: `list`)
 
 | Action | Needs | Behavior |
 |---|---|---|
 | `list` | — | All months with recorded data. |
-| `create` | `month_key` (default current), `copy_pending` | Initializes via `sp_create_month`; errors if it exists. |
+| `create` | `month_key` (default current), `copy_pending`, `carry_balances` | Initializes via `sp_create_month` and optionally carries closing account balances from the previous month; errors if it exists. |
+| `close` | `month_key` (default current) | Locks the month against mutations to protect historical balances. |
+| `reopen` | `month_key` (default current) | Unlocks a previously closed month for editing. |
 | `delete` | `month_key` (**required, never defaulted**) | Deletes month + all data. **Irreversible — confirm first.** |
 
 ### 📝 Notes — `manage_notes` (RO: `list`)

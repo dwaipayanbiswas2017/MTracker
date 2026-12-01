@@ -343,6 +343,40 @@ CREATE TABLE personal_access_tokens (
 ) ENGINE=InnoDB COMMENT='Personal Access Tokens for MCP API authentication';
 
 -- ============================================
+-- CATEGORY BUDGETS TABLE
+-- Monthly spending caps per category
+-- ============================================
+CREATE TABLE IF NOT EXISTS category_budgets (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id VARCHAR(50) NOT NULL,
+    month_key VARCHAR(7) NOT NULL,
+    category_name VARCHAR(50) NOT NULL,
+    budget_amount DECIMAL(15, 2) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+
+    UNIQUE KEY uk_user_month_cat (user_id, month_key, category_name),
+    INDEX idx_user_month (user_id, month_key),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Per-category monthly spending limits';
+
+-- ============================================
+-- CHAT MESSAGES TABLE
+-- Persistent AI assistant conversation history
+-- ============================================
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id VARCHAR(50) NOT NULL,
+    role ENUM('user', 'assistant') NOT NULL,
+    content MEDIUMTEXT NOT NULL,
+    model_id VARCHAR(120) DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    INDEX idx_user_created (user_id, created_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='Persisted AI chat history per user';
+
+-- ============================================
 -- VIEWS
 -- ============================================
 

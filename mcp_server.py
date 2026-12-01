@@ -586,19 +586,20 @@ class MTrackerMCPServer:
                 "both overwritten), `delete` (needs id; permanent), `pay` "
                 "(needs id, amount and account; records a partial payment, "
                 "reduces the remaining balance and creates a paid expense; "
-                "month_key defaults to the current month)."
+                "month_key defaults to the current month), `history` "
+                "(optional id; returns partial payment installment history)."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "add", "update", "delete", "pay"],
+                        "enum": ["list", "add", "update", "delete", "pay", "history"],
                         "description": "Which debt operation to perform",
                     },
                     "id": {
                         "type": "string",
-                        "description": "ID of the debt/loan entry (required for update, delete and pay)",
+                        "description": "ID of the debt/loan entry (required for update, delete and pay; optional filter for history)",
                     },
                     "reason": {
                         "type": "string",
@@ -632,7 +633,7 @@ class MTrackerMCPServer:
                 "required": ["action"],
             },
             handler=self._handle_manage_debts,
-            read_actions={"list"},
+            read_actions={"list", "history"},
         )
 
         # ── Notes & Months ────────────────────────────
@@ -643,25 +644,32 @@ class MTrackerMCPServer:
                 "Manage tracked months. "
                 "Actions: `list` (all months with data), `create` (initializes "
                 "a month, optionally carrying pending items forward with "
-                "copy_pending; fails if it exists; month defaults to current), "
-                "`delete` (deletes a month and all its data — irreversible, "
-                "confirm first; month_key is required, never defaulted)."
+                "copy_pending and closing balances with carry_balances; fails "
+                "if it exists; month defaults to current), `close` (locks a "
+                "month against edits; month_key defaults to current), `reopen` "
+                "(unlocks a closed month), `delete` (deletes a month and all "
+                "its data — irreversible, confirm first; month_key is required, "
+                "never defaulted)."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "create", "delete"],
+                        "enum": ["list", "create", "delete", "close", "reopen"],
                         "description": "Which month operation to perform",
                     },
                     "month_key": {
                         "type": "string",
-                        "description": "Month identifier in YYYY-MM format (optional for create, defaults to current month; required for delete)",
+                        "description": "Month identifier in YYYY-MM format (optional for create/close/reopen, defaults to current month; required for delete)",
                     },
                     "copy_pending": {
                         "type": "boolean",
                         "description": "For create: copy pending expenses from the previous month",
+                    },
+                    "carry_balances": {
+                        "type": "boolean",
+                        "description": "For create: carry forward closing account balances from the previous month as opening balances",
                     },
                 },
                 "required": ["action"],
@@ -985,9 +993,25 @@ class MTrackerMCPServer:
             data["openingBalance"] = {}
         return data
 
+    def _read_writable_month(self, user_id: str, month_key: str) -> tuple[dict | None, dict | None]:
+        """Read month data and verify it exists and is not closed."""
+        data = self._read_month_and_append(user_id, month_key)
+        if data is None:
+            return None, {"error": f"Month {month_key} not found. Use create_month first."}
+        err = self._closed_err(data, month_key)
+        if err:
+            return None, err
+        return data, None
+
     def _save_month(self, user_id: str, month_key: str, data: dict) -> bool:
         """Persist month data via the full-state sync."""
         return self.db.save_month_data(user_id, month_key, data)
+
+    @staticmethod
+    def _closed_err(data: dict, month_key: str) -> dict | None:
+        if data and data.get("is_closed"):
+            return {"error": f"Month {month_key} is closed/locked. Reopen it before making changes."}
+        return None
 
     def _get_account_map(self, user_id: str) -> dict:
         """Return {account_name: account_id} lookup."""
@@ -1009,19 +1033,27 @@ class MTrackerMCPServer:
         total_expenses = total_paid + total_personal
         ob = data.get("openingBalance", {})
         total_opening = sum(float(v) for v in ob.values()) if isinstance(ob, dict) else float(ob or 0)
+        savings_rate = round(((total_income - total_expenses) / total_income) * 100, 1) if total_income > 0 else 0.0
 
-        return {
+        summary = {
             "month_key": month_key,
+            "is_closed": bool(data.get("is_closed")),
             "total_income": total_income,
             "total_expenses": total_expenses,
             "total_paid_expenses": total_paid,
             "total_personal_expenses": total_personal,
             "opening_balance": total_opening,
             "net_balance": total_opening + total_income - total_expenses,
+            "savings_rate": savings_rate,
             "transaction_count": len(data["paidExpenses"]) + len(data["personalExpenses"]),
             "pending_count": len(data["pendingExpenses"]),
             "note_count": len(data["notes"]),
         }
+        if hasattr(self.db, "get_budgets"):
+            budgets = self.db.get_budgets(user_id, month_key)
+            if budgets:
+                summary["budgets"] = budgets
+        return summary
 
     _MONTH_SECTIONS = ("income", "paidExpenses", "personalExpenses", "pendingExpenses", "notes", "openingBalance")
 
@@ -1121,9 +1153,9 @@ class MTrackerMCPServer:
 
     def _handle_add_paid_expense(self, user_id: str, user_name: str, month_key: str, amount: float, reason: str, category: str, account: str, date: str = None) -> dict:
         """Record a completed transaction by appending to the month's paid expenses."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         cats = self.db.get_categories(user_id)
         if category not in cats:
@@ -1151,9 +1183,9 @@ class MTrackerMCPServer:
 
     def _handle_add_income(self, user_id: str, user_name: str, month_key: str, amount: float, source: str, account: str) -> dict:
         """Record a new income entry."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         accs = self._get_account_map(user_id)
         if account not in accs:
@@ -1175,9 +1207,9 @@ class MTrackerMCPServer:
 
     def _handle_add_pending_item(self, user_id: str, user_name: str, month_key: str, amount: float, reason: str, category: str) -> dict:
         """Add an item to the monthly pending/budget list."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         cats = self.db.get_categories(user_id)
         if category not in cats:
@@ -1200,9 +1232,9 @@ class MTrackerMCPServer:
     def _handle_transfer_funds(self, user_id: str, user_name: str, month_key: str, from_account: str, to_account: str, amount: float, reason: str = None) -> dict:
         """Move money between accounts using linked expense + income entries."""
         month_key = self._resolve_month(month_key)
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         accs = self._get_account_map(user_id)
         if from_account not in accs:
@@ -1449,13 +1481,21 @@ class MTrackerMCPServer:
         """Get a list of all months that have financial data recorded."""
         return self.db.get_months(user_id)
 
-    def _handle_create_month(self, user_id: str, user_name: str, month_key: str, copy_pending: bool = False) -> dict:
-        """Initialize a new month, optionally carrying pending items forward."""
-        result = self.db.create_month(user_id, month_key, copy_pending)
+    def _handle_create_month(self, user_id: str, user_name: str, month_key: str, copy_pending: bool = False, carry_balances: bool = False) -> dict:
+        """Initialize a new month, optionally carrying pending items and closing balances forward."""
+        result = self.db.create_month(user_id, month_key, copy_pending, carry_balances=carry_balances)
         if result:
-            self._audit(user_id, "INSERT", "months", month_key, {"copy_pending": copy_pending})
+            self._audit(user_id, "INSERT", "months", month_key, {"copy_pending": copy_pending, "carry_balances": carry_balances})
             return {"status": "success", "message": f"Month {month_key} initialized.", "data": result}
         return {"error": f"Could not create month {month_key}. It may already exist."}
+
+    def _handle_set_month_closed(self, user_id: str, user_name: str, month_key: str, is_closed: bool) -> dict:
+        """Lock or unlock a tracked month."""
+        if self.db.set_month_closed(user_id, month_key, is_closed):
+            self._audit(user_id, "UPDATE", "months", month_key, {"is_closed": is_closed})
+            state = "closed" if is_closed else "reopened"
+            return {"status": "success", "message": f"Month {month_key} {state}."}
+        return {"error": f"Month {month_key} not found."}
 
     def _handle_delete_month(self, user_id: str, user_name: str, month_key: str) -> dict:
         """Delete an entire month and all its financial data (irreversible)."""
@@ -1466,9 +1506,9 @@ class MTrackerMCPServer:
 
     def _handle_add_note(self, user_id: str, user_name: str, month_key: str, title: str, content: str) -> dict:
         """Save a text note for a specific month."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         item = {
             "id": str(datetime.now().timestamp()),
@@ -1539,9 +1579,9 @@ class MTrackerMCPServer:
 
     def _handle_add_daily_expense(self, user_id: str, user_name: str, month_key: str, amount: float, reason: str, account: str, category: str = "Personal", date: str = None) -> dict:
         """Record a small daily/personal spend as a daily-log entry."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         accs = self._get_account_map(user_id)
         if account not in accs:
@@ -1564,9 +1604,9 @@ class MTrackerMCPServer:
 
     def _handle_set_opening_balance(self, user_id: str, user_name: str, month_key: str, account: str, amount: float) -> dict:
         """Set the opening balance for one account in a month."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         accs = self._get_account_map(user_id)
         if account not in accs:
@@ -1588,9 +1628,9 @@ class MTrackerMCPServer:
 
     def _handle_delete_pending_item(self, user_id: str, user_name: str, month_key: str, item_id: str) -> dict:
         """Remove a planned/pending budget item from a month."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         before = len(data["pendingExpenses"])
         data["pendingExpenses"] = [i for i in data["pendingExpenses"] if str(i.get("id")) != str(item_id)]
@@ -1604,9 +1644,9 @@ class MTrackerMCPServer:
 
     def _handle_update_expense(self, user_id: str, user_name: str, month_key: str, expense_id: str, amount: float = None, reason: str = None, category: str = None, account: str = None, date: str = None) -> dict:
         """Update amount/reason/category/account/date of an expense in place."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         target = None
         for exp in data["paidExpenses"] + data["personalExpenses"]:
@@ -1644,9 +1684,9 @@ class MTrackerMCPServer:
 
     def _handle_update_income(self, user_id: str, user_name: str, month_key: str, income_id: str, amount: float = None, source: str = None, account: str = None) -> dict:
         """Update amount/source/account of an income entry in place."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         target = None
         for inc in data["income"]:
@@ -1677,9 +1717,9 @@ class MTrackerMCPServer:
 
     def _handle_delete_income(self, user_id: str, user_name: str, month_key: str, income_id: str) -> dict:
         """Remove an income entry, cascading to a linked transfer expense."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         target = None
         for inc in data["income"]:
@@ -1716,9 +1756,9 @@ class MTrackerMCPServer:
 
     def _handle_delete_note(self, user_id: str, user_name: str, month_key: str, note_id: str) -> dict:
         """Permanently remove a text note from a month."""
-        data = self._read_month_and_append(user_id, month_key)
-        if data is None:
-            return {"error": f"Month {month_key} not found. Use create_month first."}
+        data, err = self._read_writable_month(user_id, month_key)
+        if err:
+            return err
 
         before = len(data["notes"])
         data["notes"] = [n for n in data["notes"] if str(n.get("id")) != str(note_id)]
@@ -1773,9 +1813,9 @@ class MTrackerMCPServer:
             err = self._need(locals(), "expense_id")
             if err:
                 return {"error": err}
-            data = self._read_month_and_append(user_id, month_key)
-            if data is None:
-                return {"error": f"Month {month_key} not found. Use manage_months(create) first."}
+            data, err = self._read_writable_month(user_id, month_key)
+            if err:
+                return err
             found = any(str(e.get("id")) == str(expense_id) for e in data["paidExpenses"] + data["personalExpenses"])
             if not found:
                 return {"error": "Expense not found."}
@@ -1857,9 +1897,11 @@ class MTrackerMCPServer:
         return {"error": f"Unknown action '{action}'. Valid: list, add, update."}
 
     def _handle_manage_debts(self, user_id: str, user_name: str, action: str, id: str = None, reason: str = None, total_amount: float = None, category: str = None, date: str = None, amount: float = None, account: str = None, month_key: str = None) -> dict:
-        """Route a debt/loan job (list, add, update, delete, pay) to its handler."""
+        """Route a debt/loan job (list, add, update, delete, pay, history) to its handler."""
         if action == "list":
             return self._handle_list_long_pending(user_id, user_name)
+        if action == "history":
+            return {"payments": self.db.get_long_pending_payments(user_id, id)}
         if action == "add":
             err = self._need(locals(), "reason", "total_amount")
             if err:
@@ -1880,7 +1922,7 @@ class MTrackerMCPServer:
             if err:
                 return {"error": err}
             return self._handle_pay_long_pending(user_id, user_name, id, amount, account, self._resolve_month(month_key))
-        return {"error": f"Unknown action '{action}'. Valid: list, add, update, delete, pay."}
+        return {"error": f"Unknown action '{action}'. Valid: list, add, update, delete, pay, history."}
 
     def _handle_manage_notes(self, user_id: str, user_name: str, action: str, month_key: str = None, note_id: str = None, title: str = None, content: str = None) -> dict:
         """Route a note job (add, list, delete) to its handler."""
@@ -1899,17 +1941,21 @@ class MTrackerMCPServer:
             return self._handle_delete_note(user_id, user_name, month_key, note_id)
         return {"error": f"Unknown action '{action}'. Valid: add, list, delete."}
 
-    def _handle_manage_months(self, user_id: str, user_name: str, action: str, month_key: str = None, copy_pending: bool = False) -> dict:
-        """Route a month job (list, create, delete) to its handler."""
+    def _handle_manage_months(self, user_id: str, user_name: str, action: str, month_key: str = None, copy_pending: bool = False, carry_balances: bool = False) -> dict:
+        """Route a month job (list, create, close, reopen, delete) to its handler."""
         if action == "list":
             return self._handle_list_months(user_id, user_name)
         if action == "create":
-            return self._handle_create_month(user_id, user_name, self._resolve_month(month_key), copy_pending or False)
+            return self._handle_create_month(user_id, user_name, self._resolve_month(month_key), copy_pending or False, carry_balances or False)
+        if action == "close":
+            return self._handle_set_month_closed(user_id, user_name, self._resolve_month(month_key), True)
+        if action == "reopen":
+            return self._handle_set_month_closed(user_id, user_name, self._resolve_month(month_key), False)
         if action == "delete":
             if not month_key:
                 return {"error": "month_key is required for delete (no default — deleting a month is irreversible)."}
             return self._handle_delete_month(user_id, user_name, month_key)
-        return {"error": f"Unknown action '{action}'. Valid: list, create, delete."}
+        return {"error": f"Unknown action '{action}'. Valid: list, create, close, reopen, delete."}
 
     def _handle_manage_profile(self, user_id: str, user_name: str, action: str, name: str = None, currency_pref: str = None, default_account: str = None, default_account_id: int = None) -> dict:
         """Route a profile job (get, update) to its handler."""

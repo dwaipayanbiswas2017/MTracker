@@ -10,37 +10,61 @@ CLI usage:
     python agent.py
 
 Programmatic usage (from Flask):
-    from agent import get_response
+    from agent import get_response, get_response_with_meta, iter_stream_response
     reply = get_response("Hello", user_id="...", mcp_server=mcp_server)
 
 API keys are read from environment variables:
   NVIDIA_API_KEY
 """
 
+import asyncio
 import inspect
 import json
 import os
-from dataclasses import dataclass
+import queue
+import threading
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 from dotenv import load_dotenv
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.messages import ModelRequest, SystemPromptPart
+from pydantic_ai import Agent, AgentRunResultEvent, RunContext
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    SystemPromptPart,
+    TextPart,
+    TextPartDelta,
+    UserPromptPart,
+)
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.tools import Tool
 
-load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 
 MODEL_ID = "google/diffusiongemma-26b-a4b-it"
 
+AVAILABLE_MODELS = [
+    {"id": "google/diffusiongemma-26b-a4b-it", "label": "DiffusionGemma 26B (Default)"},
+    {"id": "meta/llama-3.3-70b-instruct", "label": "Llama 3.3 70B Instruct"},
+    {"id": "qwen/qwen2.5-72b-instruct", "label": "Qwen 2.5 72B Instruct"},
+    {"id": "deepseek-ai/deepseek-v3.1", "label": "DeepSeek V3.1"},
+]
+
+_ALLOWED_MODEL_IDS = {m["id"] for m in AVAILABLE_MODELS}
+
 # The in-process agent always operates with full permissions for its user.
 # Read-only enforcement applies only to over-the-wire PAT tokens.
 _AGENT_SCOPE = "read_write"
+
+_MAX_HISTORY_MESSAGES = 40
 
 
 # ─────────────────────────────────────────────────────────
@@ -55,20 +79,30 @@ class AgentDeps:
     mcp_server: Any  # MTrackerMCPServer instance
     user_name: str = "User"
     currency: str = "INR"
+    tools_used: list[str] = field(default_factory=list)
+    mutated: bool = False
 
 
 # ─────────────────────────────────────────────────────────
 #  Model
 # ─────────────────────────────────────────────────────────
 
-def _make_model():
-    """Return the pydantic-ai Model for NVIDIA DiffusionGemma."""
+def resolve_model_id(model_id: str | None) -> str:
+    """Return a validated model id, falling back to MODEL_ID."""
+    if model_id and model_id in _ALLOWED_MODEL_IDS:
+        return model_id
+    return MODEL_ID
+
+
+def _make_model(model_id: str | None = None):
+    """Return the pydantic-ai Model for the requested NVIDIA-hosted model."""
     key = os.environ.get("NVIDIA_API_KEY")
     if not key:
         raise ValueError("NVIDIA_API_KEY is not set. Please set it in your .env file or environment.")
+    chosen = resolve_model_id(model_id)
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=30.0))
     provider = OpenAIProvider(base_url="https://integrate.api.nvidia.com/v1", api_key=key, http_client=http_client)
-    return OpenAIChatModel(MODEL_ID, provider=provider)
+    return OpenAIChatModel(chosen, provider=provider)
 
 
 # ─────────────────────────────────────────────────────────
@@ -88,6 +122,18 @@ _TYPE_MAP = {
 }
 
 
+def _is_mutating_call(mcp_server: Any, tool_name: str, args: dict, result: Any) -> bool:
+    """Return True when a tool call succeeded and performed a write action."""
+    if isinstance(result, dict) and "error" in result:
+        return False
+    tool_def = mcp_server.get_tool(tool_name) if hasattr(mcp_server, "get_tool") else None
+    if tool_def is None:
+        return False
+    if tool_def.read_actions is not None:
+        return args.get("action") not in tool_def.read_actions
+    return not tool_def.read_only
+
+
 def _make_tool_proxy(name: str, input_schema: dict):
     """Build an async function that forwards to the MCP server in-process.
 
@@ -98,8 +144,6 @@ def _make_tool_proxy(name: str, input_schema: dict):
     props = input_schema.get("properties", {}) or {}
     required = set(input_schema.get("required", []) or [])
 
-    # Namespace for the dynamically-compiled function. It must be able to
-    # resolve every annotation referenced in the generated code.
     ns: dict = {}
     exec(
         "from typing import Optional, Annotated, Literal\n"
@@ -112,11 +156,8 @@ def _make_tool_proxy(name: str, input_schema: dict):
     param_defs: list[inspect.Parameter] = []
     arg_names: list[str] = []
 
-    # Required params first: Python forbids non-default arguments after defaults,
-    # and schemas may list an optional property before a required one.
     ordered = sorted(props.items(), key=lambda kv: kv[0] not in required)
     for pname, pmeta in ordered:
-        # String enums become Literal[...] so the model sees the allowed values.
         enum_vals = pmeta.get("enum") if isinstance(pmeta, dict) else None
         if isinstance(enum_vals, list) and enum_vals and all(isinstance(v, str) for v in enum_vals):
             type_expr = "Literal[" + ", ".join(repr(v) for v in enum_vals) + "]"
@@ -150,18 +191,23 @@ def _make_tool_proxy(name: str, input_schema: dict):
     args_dict = ", ".join(f"'{n}': {n}" for n in arg_names)
     body = (
         "async def proxy(ctx, " + (", ".join(arg_names) if arg_names else "") + "):\n"
+        f"    _args = {{{args_dict}}}\n"
         "    _r = ctx.deps.mcp_server.call_tool(\n"
-        f"        {name!r}, {{{args_dict}}},\n"
+        f"        {name!r}, _args,\n"
         "        user_id=ctx.deps.user_id,\n"
         "        user_name=ctx.deps.user_name,\n"
         f"        scope={_AGENT_SCOPE!r},\n"
         "    )\n"
+        f"    ctx.deps.tools_used.append({name!r})\n"
+        f"    if _is_mutating(ctx.deps.mcp_server, {name!r}, _args, _r):\n"
+        "        ctx.deps.mutated = True\n"
         "    if isinstance(_r, dict) and 'error' in _r:\n"
         "        return _r['error']\n"
         "    return json.dumps(_r, default=str)"
     )
 
     g: dict = dict(ns)
+    g["_is_mutating"] = _is_mutating_call
     exec(compile(body, "<proxy>", "exec"), g)
     proxy = g["proxy"]
     proxy.__signature__ = sig
@@ -198,50 +244,187 @@ DEFAULT_SYSTEM_PROMPT = (
     "CRITICAL: You MUST use the provided tools to answer ANY question about "
     "the user's financial data. Do NOT rely on your own knowledge. "
     "For questions about specific expenses, dates, or amounts, use "
-    "get_month_data which returns all income, expenses (with dates), and "
-    "pending items for a month. Use list_months first to find which months "
-    "exist. Use get_summary for high-level totals. Use get_last_expense_date "
-    "to find the most recent expense entry. "
-    "There are TWO types of expenses: regular paid expenses and "
-    "personal/daily expenses (small daily spends logged as daily logs). "
+    "get_month_data (pass `sections` when you only need specific buckets). "
+    "Use manage_months with action='list' first to find which months exist. "
+    "Use get_summary for high-level totals and get_account_balances for "
+    "per-account balances. Use get_last_expense_date to find the most recent "
+    "expense entry. "
+    "There are TWO types of expenses: regular paid expenses (`add_paid`) and "
+    "personal/daily expenses (`add_daily`, small daily spends logged as daily logs). "
     "Both count toward total expenses. "
-    "Always confirm before writing data. Answer clearly and concisely."
+    "Always confirm before writing or deleting data unless the user explicitly "
+    "instructed the action in their message (especially destructive operations "
+    "like deleting a month or debt). Answer clearly and concisely using Markdown."
 )
 
 
 # ─────────────────────────────────────────────────────────
-#  Reusable API
+#  Agent & per-user history cache
 # ─────────────────────────────────────────────────────────
 
-_agent_cache: dict[str, dict] = {}
+_agent_cache: dict[tuple[int, str], Agent] = {}
+_user_histories: dict[tuple[int, str], list[Any]] = {}
+_cache_lock = threading.Lock()
 
 
 def _is_system_msg(msg) -> bool:
     return isinstance(msg, ModelRequest) and any(
-        p.part_kind == 'system-prompt' for p in msg.parts
+        p.part_kind == "system-prompt" for p in msg.parts
     )
 
 
-def create_agent(mcp_server: Any = None, system_prompt: str | None = None) -> dict:
-    """Create (or return a cached) Pydantic AI agent with MCP-driven tools.
+def create_agent(
+    mcp_server: Any = None,
+    system_prompt: str | None = None,
+    model_id: str | None = None,
+) -> dict:
+    """Create (or return a cached) Pydantic AI agent wrapper with MCP-driven tools.
 
-    The cache is keyed by ``mcp_server`` instance, so a fresh server builds a
-    fresh tool set.
+    Note: Returns ``{"agent": Agent, "history": list}`` for compatibility;
+    per-user conversation isolation is handled via ``_get_user_history``.
     """
-    key = f"agent:{id(mcp_server) if mcp_server is not None else 'none'}"
-    if key in _agent_cache:
-        return _agent_cache[key]
+    chosen_model = resolve_model_id(model_id)
+    srv_id = id(mcp_server) if mcp_server is not None else 0
+    key = (srv_id, chosen_model)
 
-    model = _make_model()
-    agent = Agent(
-        model=model,
-        system_prompt=system_prompt or DEFAULT_SYSTEM_PROMPT,
-        deps_type=AgentDeps,
-        tools=_build_tools(mcp_server),
+    with _cache_lock:
+        agent = _agent_cache.get(key)
+        if agent is None:
+            model = _make_model(chosen_model)
+            agent = Agent(
+                model=model,
+                system_prompt=system_prompt or DEFAULT_SYSTEM_PROMPT,
+                deps_type=AgentDeps,
+                tools=_build_tools(mcp_server),
+            )
+            _agent_cache[key] = agent
+    return {"agent": agent, "history": []}
+
+
+def _hydrate_history_from_db(db: Any, user_id: str) -> list[Any]:
+    """Load persisted chat messages from DB into pydantic-ai message history."""
+    if db is None or not hasattr(db, "get_chat_history"):
+        return []
+    try:
+        rows = db.get_chat_history(user_id, limit=12) or []
+    except Exception:
+        return []
+    msgs: list[Any] = []
+    for r in rows:
+        role = r.get("role")
+        content = r.get("content") or ""
+        if not content:
+            continue
+        if role == "user":
+            msgs.append(ModelRequest(parts=[UserPromptPart(content=content)]))
+        elif role == "assistant":
+            msgs.append(ModelResponse(parts=[TextPart(content=content)]))
+    return msgs
+
+
+def _get_user_history(mcp_server: Any, user_id: str, db: Any = None) -> list[Any]:
+    srv_id = id(mcp_server) if mcp_server is not None else 0
+    key = (srv_id, str(user_id))
+    with _cache_lock:
+        if key not in _user_histories:
+            _user_histories[key] = _hydrate_history_from_db(db, str(user_id))
+        return list(_user_histories[key])
+
+
+def _set_user_history(mcp_server: Any, user_id: str, all_messages: list[Any]) -> None:
+    srv_id = id(mcp_server) if mcp_server is not None else 0
+    key = (srv_id, str(user_id))
+    cleaned = [m for m in all_messages if not _is_system_msg(m)][-_MAX_HISTORY_MESSAGES:]
+    with _cache_lock:
+        _user_histories[key] = cleaned
+
+
+def clear_user_history(user_id: str, mcp_server: Any = None) -> None:
+    """Drop in-memory conversation history for one user."""
+    with _cache_lock:
+        if mcp_server is None:
+            to_del = [k for k in _user_histories if k[1] == str(user_id)]
+            for k in to_del:
+                _user_histories.pop(k, None)
+        else:
+            _user_histories.pop((id(mcp_server), str(user_id)), None)
+
+
+def _prepare_call_context(
+    user_id: str,
+    mcp_server: Any,
+    db: Any = None,
+    model_id: str | None = None,
+) -> tuple[Agent, AgentDeps, str, list[Any], str]:
+    if mcp_server is None:
+        raise ValueError("mcp_server is required for the agent to access tools.")
+
+    profile = None
+    if db is not None:
+        profile = db.get_user_by_id(user_id)
+    if profile is None:
+        prof_result = mcp_server.call_tool(
+            "manage_profile",
+            {"action": "get"},
+            user_id=user_id,
+            user_name="User",
+            scope=_AGENT_SCOPE,
+        )
+        if isinstance(prof_result, dict) and "error" not in prof_result:
+            profile = prof_result
+
+    user_name = (profile or {}).get("name") or "User"
+    currency = (profile or {}).get("currency_pref") or "INR"
+
+    chosen_model = resolve_model_id(model_id)
+    agent = create_agent(mcp_server, model_id=chosen_model)["agent"]
+    deps = AgentDeps(user_id=user_id, user_name=user_name, currency=currency, mcp_server=mcp_server)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    current_month = datetime.now().strftime("%Y-%m")
+    instructions = (
+        f"You are helping {user_name}. Today's date is {today} "
+        f"(current month: {current_month}). The user's currency is {currency}. "
+        f"Always use {currency} when discussing amounts. "
+        f"Month keys use YYYY-MM format (e.g., '{current_month}' for this month)."
     )
-    entry = {"agent": agent, "history": []}
-    _agent_cache[key] = entry
-    return entry
+    history = _get_user_history(mcp_server, user_id, db=db)
+    return agent, deps, instructions, history, chosen_model
+
+
+def get_response_with_meta(
+    message: str,
+    *,
+    user_id: str,
+    mcp_server: Any,
+    db: Any = None,
+    model_id: str | None = None,
+) -> dict:
+    """Send a message to the agent and return reply + tool/mutation metadata."""
+    agent, deps, instructions, history, chosen_model = _prepare_call_context(
+        user_id, mcp_server, db=db, model_id=model_id
+    )
+
+    try:
+        result = agent.run_sync(
+            message,
+            message_history=history,
+            deps=deps,
+            instructions=instructions,
+            model_settings={"max_tokens": 2048},
+        )
+    except (IndexError, ValueError) as e:
+        raise RuntimeError(
+            f"Model returned an unexpected response ({type(e).__name__}: {e})."
+        ) from e
+
+    _set_user_history(mcp_server, user_id, result.all_messages())
+    return {
+        "reply": result.output,
+        "mutated": deps.mutated,
+        "tools_used": deps.tools_used,
+        "model": chosen_model,
+    }
 
 
 def get_response(
@@ -250,72 +433,93 @@ def get_response(
     user_id: str,
     mcp_server: Any,
     db: Any = None,
+    model_id: str | None = None,
 ) -> str:
-    """Send a message to the agent and return its text reply.
+    """Send a message to the agent and return its text reply."""
+    return get_response_with_meta(
+        message,
+        user_id=user_id,
+        mcp_server=mcp_server,
+        db=db,
+        model_id=model_id,
+    )["reply"]
 
-    Args:
-        message: The user's message.
-        user_id: The MTracker user id the agent acts as.
-        mcp_server: An ``MTrackerMCPServer`` instance providing all tools.
-        db: Optional DatabaseController used only to pre-fetch profile context.
-            If omitted, profile context is fetched via the ``get_profile`` tool.
 
-    All tools execute through ``mcp_server.call_tool(...)``. Conversation
-    history is maintained.
-    """
-    if mcp_server is None:
-        raise ValueError("mcp_server is required for the agent to access tools.")
-
-    # Load user profile for dynamic context (db is a fast path; fall back to
-    # the get_profile tool when no db handle is available).
-    profile = None
-    if db is not None:
-        profile = db.get_user_by_id(user_id)
-    if profile is None:
-        prof_result = mcp_server.call_tool("get_profile", {}, user_id=user_id, user_name="User", scope=_AGENT_SCOPE)
-        if isinstance(prof_result, dict) and "error" not in prof_result:
-            profile = prof_result
-
-    user_name = (profile or {}).get("name") or "User"
-    currency = (profile or {}).get("currency_pref") or "INR"
-
-    entry = create_agent(mcp_server)
-    agent = entry["agent"]
-    deps = AgentDeps(user_id=user_id, user_name=user_name, currency=currency, mcp_server=mcp_server)
-
-    today = datetime.now().strftime("%Y-%m-%d")
-    current_month = datetime.now().strftime("%Y-%m")
-
-    # Per-call instructions (always fresh — not cached with the agent)
-    instructions = (
-        f"You are helping {user_name}. Today's date is {today} "
-        f"(current month: {current_month}). The user's currency is {currency}. "
-        f"Always use {currency} when discussing amounts. "
-        f"Month keys use YYYY-MM format (e.g., '{current_month}' for this month)."
+def iter_stream_response(
+    message: str,
+    *,
+    user_id: str,
+    mcp_server: Any,
+    db: Any = None,
+    model_id: str | None = None,
+) -> Iterator[dict]:
+    """Yield streaming SSE event dicts while running the Pydantic AI agent."""
+    agent, deps, instructions, history, chosen_model = _prepare_call_context(
+        user_id, mcp_server, db=db, model_id=model_id
     )
 
-    try:
-        result = agent.run_sync(
-            message,
-            message_history=entry["history"],
-            deps=deps,
-            instructions=instructions,
-            model_settings={"max_tokens": 2048},
-        )
-    except (IndexError, ValueError) as e:
-        raise RuntimeError(
-            f"Model returned an unexpected response "
-            f"({type(e).__name__}: {e})."
-        ) from e
+    q: queue.Queue = queue.Queue()
+    _SENTINEL = object()
 
-    entry["history"] = [m for m in result.all_messages() if not _is_system_msg(m)]
-    return result.output
+    async def _runner():
+        final_output = ""
+        try:
+            q.put({"type": "status", "message": "Thinking…"})
+            async with agent.run_stream_events(
+                message,
+                message_history=history,
+                deps=deps,
+                instructions=instructions,
+                model_settings={"max_tokens": 2048},
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, FunctionToolCallEvent):
+                        tool_name = getattr(event.part, "tool_name", "tool")
+                        q.put({
+                            "type": "tool",
+                            "name": tool_name,
+                            "message": f"Using {tool_name}…",
+                        })
+                    elif isinstance(event, PartStartEvent):
+                        if isinstance(event.part, TextPart) and event.part.content:
+                            q.put({"type": "delta", "text": event.part.content})
+                    elif isinstance(event, PartDeltaEvent):
+                        if isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                            q.put({"type": "delta", "text": event.delta.content_delta})
+                    elif isinstance(event, AgentRunResultEvent):
+                        final_output = str(event.result.output or "")
+                        _set_user_history(mcp_server, user_id, event.result.all_messages())
+
+            q.put({
+                "type": "done",
+                "reply": final_output,
+                "mutated": deps.mutated,
+                "tools_used": deps.tools_used,
+                "model": chosen_model,
+            })
+        except Exception as exc:
+            q.put({"type": "error", "error": str(exc)})
+        finally:
+            q.put(_SENTINEL)
+
+    def _thread_target():
+        asyncio.run(_runner())
+
+    thread = threading.Thread(target=_thread_target, daemon=True)
+    thread.start()
+
+    while True:
+        item = q.get()
+        if item is _SENTINEL:
+            break
+        yield item
 
 
 def reset_agent():
-    """Drop the cached agents."""
-    global _agent_cache
-    _agent_cache.clear()
+    """Drop all cached agents and per-user conversation histories."""
+    with _cache_lock:
+        _agent_cache.clear()
+        _user_histories.clear()
 
 
 # ─────────────────────────────────────────────────────────
@@ -328,10 +532,10 @@ def main() -> None:
 
     db = DatabaseController(
         {
-            'host': os.getenv('host'),
-            'user': os.getenv('user'),
-            'password': os.getenv('password'),
-            'database': os.getenv('database'),
+            "host": os.getenv("host"),
+            "user": os.getenv("user"),
+            "password": os.getenv("password"),
+            "database": os.getenv("database"),
         }
     )
     mcp_server = MTrackerMCPServer(db)

@@ -1,11 +1,12 @@
 import mysql.connector
-from mysql.connector import Error
-from datetime import datetime
+from mysql.connector import Error, pooling
+from datetime import datetime, timedelta
 import json
 import os
 import subprocess
 import gzip
 import shutil
+import threading
 
 _MYSQLDUMP_PATH = shutil.which('mysqldump') or '/usr/bin/mysqldump'
 _MYSQL_PATH = shutil.which('mysql') or '/usr/bin/mysql'
@@ -23,43 +24,121 @@ class DatabaseController:
         :param config: Dictionary containing 'host', 'user', 'password', and 'database'
         """
         self.config = config
+        self._pool = None
+        self._pool_lock = threading.Lock()
         self._migrate_schema()
 
     def _migrate_schema(self):
         """Applies lightweight, idempotent migrations to keep production DB in sync."""
+        import re as _re
         conn = self.get_connection()
         if not conn:
             return
         try:
             cursor = conn.cursor()
+            # Match users.id charset/collation so foreign keys succeed across MySQL/MariaDB versions
+            cursor.execute(
+                "SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.columns "
+                "WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'id'"
+            )
+            col_info = cursor.fetchone()
+            users_charset, users_collation = ('utf8mb4', 'utf8mb4_unicode_ci')
+            if col_info and col_info[0] and col_info[1]:
+                if _re.match(r'^[a-zA-Z0-9_]+$', col_info[0]) and _re.match(r'^[a-zA-Z0-9_]+$', col_info[1]):
+                    users_charset, users_collation = col_info[0], col_info[1]
+            table_charset_clause = f"DEFAULT CHARSET={users_charset} COLLATE={users_collation}"
+
             # pin_hash for dashboard privacy PIN
-            cursor.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'pin_hash'"
-            )
-            if cursor.fetchone()[0] == 0:
-                cursor.execute("ALTER TABLE users ADD COLUMN pin_hash VARCHAR(255) NULL")
-                conn.commit()
+            try:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'pin_hash'"
+                )
+                if cursor.fetchone()[0] == 0:
+                    cursor.execute("ALTER TABLE users ADD COLUMN pin_hash VARCHAR(255) NULL")
+                    conn.commit()
+            except Error as e:
+                print(f"Error migrating pin_hash: {e}")
+
             # pin_length for auto-submitting the privacy PIN (4-8 digits)
-            cursor.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'pin_length'"
-            )
-            if cursor.fetchone()[0] == 0:
-                cursor.execute("ALTER TABLE users ADD COLUMN pin_length INT NULL")
+            try:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'pin_length'"
+                )
+                if cursor.fetchone()[0] == 0:
+                    cursor.execute("ALTER TABLE users ADD COLUMN pin_length INT NULL")
+                    conn.commit()
+            except Error as e:
+                print(f"Error migrating pin_length: {e}")
+
+            # category_budgets table for monthly per-category spending caps
+            try:
+                cursor.execute(f"""
+                    CREATE TABLE IF NOT EXISTS category_budgets (
+                        id INT AUTO_INCREMENT PRIMARY KEY,
+                        user_id VARCHAR(50) NOT NULL,
+                        month_key VARCHAR(7) NOT NULL,
+                        category_name VARCHAR(50) NOT NULL,
+                        budget_amount DECIMAL(15, 2) NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        UNIQUE KEY uk_user_month_cat (user_id, month_key, category_name),
+                        INDEX idx_user_month (user_id, month_key),
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    ) ENGINE=InnoDB {table_charset_clause}
+                """)
                 conn.commit()
+            except Error as e:
+                print(f"Error migrating category_budgets: {e}")
+
+            # chat_messages table for persistent AI conversation history
+            try:
+                cursor.execute(f"""
+                    CREATE TABLE IF NOT EXISTS chat_messages (
+                        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                        user_id VARCHAR(50) NOT NULL,
+                        role ENUM('user', 'assistant') NOT NULL,
+                        content MEDIUMTEXT NOT NULL,
+                        model_id VARCHAR(120) DEFAULT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        INDEX idx_user_created (user_id, created_at),
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    ) ENGINE=InnoDB {table_charset_clause}
+                """)
+                conn.commit()
+            except Error as e:
+                print(f"Error migrating chat_messages: {e}")
         except Error as e:
             print(f"Error during schema migration: {e}")
         finally:
             conn.close()
 
+    def _ensure_pool(self):
+        """Lazily initialize a MySQL connection pool for better concurrency."""
+        if self._pool is not None:
+            return self._pool
+        with self._pool_lock:
+            if self._pool is None:
+                pool_name = f"mtracker_pool_{id(self)}"
+                self._pool = pooling.MySQLConnectionPool(
+                    pool_name=pool_name,
+                    pool_size=10,
+                    pool_reset_session=True,
+                    **self.config,
+                )
+        return self._pool
+
     def get_connection(self):
-        """Creates and returns a new database connection."""
+        """Returns a pooled database connection, falling back to direct connect if needed."""
         try:
-            return mysql.connector.connect(**self.config)
-        except Error as e:
-            print(f"Error connecting to MySQL: {e}")
-            return None
+            return self._ensure_pool().get_connection()
+        except Error:
+            try:
+                return mysql.connector.connect(**self.config)
+            except Error as e:
+                print(f"Error connecting to MySQL: {e}")
+                return None
 
     # --- User Management ---
 
@@ -150,6 +229,42 @@ class DatabaseController:
             return True
         except Error as e:
             print(f"Error creating user: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def seed_user_defaults(self, user_id):
+        """Seeds starter accounts and categories for newly registered users."""
+        conn = self.get_connection()
+        if not conn:
+            return False
+        try:
+            cursor = conn.cursor()
+            default_accounts = [
+                ('Cash', 'cash', 1),
+                ('Bank', 'bank', 2),
+            ]
+            for name, acc_type, order_idx in default_accounts:
+                cursor.execute(
+                    "INSERT IGNORE INTO accounts (user_id, account_name, account_type, display_order) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (user_id, name, acc_type, order_idx),
+                )
+
+            default_categories = [
+                'Food', 'Bills', 'Transport', 'Shopping', 'Entertainment',
+                'Health', 'Savings', 'Personal', 'Other', 'Transfer',
+            ]
+            for idx, cat in enumerate(default_categories, start=1):
+                cursor.execute(
+                    "INSERT IGNORE INTO categories (user_id, category_name, category_type, display_order) "
+                    "VALUES (%s, %s, 'expense', %s)",
+                    (user_id, cat, idx),
+                )
+            conn.commit()
+            return True
+        except Error as e:
+            print(f"Error seeding user defaults: {e}")
             return False
         finally:
             conn.close()
@@ -301,12 +416,13 @@ class DatabaseController:
         finally:
             conn.close()
 
-    def create_month(self, user_id, month_key, copy_pending=False):
+    def create_month(self, user_id, month_key, copy_pending=False, carry_balances=False):
         """
         Initializes a new month using a stored procedure that handles carry-forward logic.
         :param user_id: The ID of the user.
         :param month_key: Month identifier (e.g., '2025-11').
         :param copy_pending: If True, pending expenses from the previous month are copied.
+        :param carry_balances: If True, closing balances per account from the latest prior month become opening balances.
         """
         conn = self.get_connection()
         if not conn: return None
@@ -318,8 +434,58 @@ class DatabaseController:
             for result in cursor.stored_results():
                 res = result.fetchone()
 
+            if carry_balances and res and res.get('month_id'):
+                new_month_id = res['month_id']
+                cursor.execute(
+                    "SELECT id, month_key FROM months "
+                    "WHERE user_id = %s AND month_key < %s "
+                    "ORDER BY month_key DESC LIMIT 1",
+                    (user_id, month_key),
+                )
+                prev_row = cursor.fetchone()
+                if prev_row:
+                    prev_data = self.get_month_data(user_id, prev_row['month_key']) or {}
+                    ob = prev_data.get('openingBalance', {}) or {}
+                    balances = {k: float(v or 0) for k, v in ob.items()}
+                    for inc in prev_data.get('income', []):
+                        acct = inc.get('account') or 'Cash'
+                        balances[acct] = balances.get(acct, 0.0) + float(inc.get('amount') or 0)
+                    for exp in prev_data.get('paidExpenses', []) + prev_data.get('personalExpenses', []):
+                        acct = exp.get('account') or 'Cash'
+                        balances[acct] = balances.get(acct, 0.0) - float(exp.get('amount') or 0)
+
+                    cursor.execute("SELECT id, account_name FROM accounts WHERE user_id = %s AND is_active = TRUE", (user_id,))
+                    acc_map = {r['account_name']: r['id'] for r in cursor.fetchall()}
+                    for acct_name, bal in balances.items():
+                        if acct_name in acc_map and round(bal, 2) != 0:
+                            cursor.execute(
+                                "INSERT INTO opening_balances (user_id, month_id, account_id, amount) "
+                                "VALUES (%s, %s, %s, %s) "
+                                "ON DUPLICATE KEY UPDATE amount = VALUES(amount)",
+                                (user_id, new_month_id, acc_map[acct_name], round(bal, 2)),
+                            )
+
             conn.commit() # Ensure the new month and copied items are saved
             return res
+        except Error as e:
+            print(f"Error creating month: {e}")
+            return None
+        finally:
+            conn.close()
+
+    def set_month_closed(self, user_id, month_key, is_closed):
+        """Locks or unlocks a month so historical periods cannot be accidentally edited."""
+        conn = self.get_connection()
+        if not conn:
+            return False
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE months SET is_closed = %s WHERE user_id = %s AND month_key = %s",
+                (bool(is_closed), user_id, month_key),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
         finally:
             conn.close()
 
@@ -347,11 +513,16 @@ class DatabaseController:
         try:
             cursor = conn.cursor(dictionary=True)
 
-            # 1. Get month internal ID
-            cursor.execute("SELECT id FROM months WHERE user_id = %s AND month_key = %s", (user_id, month_key))
+            # 1. Get month internal ID, lock state, and version
+            cursor.execute(
+                "SELECT id, is_closed, updated_at FROM months WHERE user_id = %s AND month_key = %s",
+                (user_id, month_key),
+            )
             month_row = cursor.fetchone()
             if not month_row: return None
             month_id = month_row['id']
+            is_closed = bool(month_row.get('is_closed'))
+            version = month_row['updated_at'].isoformat() if month_row.get('updated_at') else ''
 
             # 2. Get Opening Balances (Mapping account_id back to account_name)
             query_ob = """
@@ -427,7 +598,9 @@ class DatabaseController:
                 "paidExpenses": paid_expenses,
                 "personalExpenses": personal_expenses,
                 "pendingExpenses": pending_expenses,
-                "notes": notes
+                "notes": notes,
+                "is_closed": is_closed,
+                "version": version,
             }
         finally:
             conn.close()
@@ -438,15 +611,38 @@ class DatabaseController:
         Note: This implementation clears and re-inserts transaction data to ensure consistency
         with the current JSON-based API behavior of sending the full state.
         """
+        ok, _, _ = self.save_month_data_checked(user_id, month_key, data)
+        return ok
+
+    def save_month_data_checked(self, user_id, month_key, data, expected_version=None):
+        """
+        Transactional full-state sync with closed-month guard and optional optimistic version check.
+        Returns (ok: bool, error_code: str | None, new_version: str | None).
+        """
         conn = self.get_connection()
-        if not conn: return False
+        if not conn:
+            return False, 'db_unavailable', None
         try:
             cursor = conn.cursor(dictionary=True)
 
-            # Get internal IDs
-            cursor.execute("SELECT id FROM months WHERE user_id = %s AND month_key = %s", (user_id, month_key))
+            # Get internal IDs & lock row for transactional consistency
+            cursor.execute(
+                "SELECT id, is_closed, updated_at FROM months WHERE user_id = %s AND month_key = %s FOR UPDATE",
+                (user_id, month_key),
+            )
             month_row = cursor.fetchone()
-            if not month_row: return False
+            if not month_row:
+                conn.rollback()
+                return False, 'not_found', None
+            if month_row.get('is_closed'):
+                conn.rollback()
+                return False, 'month_closed', None
+
+            current_version = month_row['updated_at'].isoformat() if month_row.get('updated_at') else ''
+            if expected_version and current_version and expected_version != current_version:
+                conn.rollback()
+                return False, 'version_conflict', current_version
+
             month_id = month_row['id']
 
             # Lookup helper to convert names to IDs
@@ -473,9 +669,6 @@ class DatabaseController:
                                  (str(item['id']), user_id, month_id, acc_id, item['source'], item['amount'], notes))
 
             # 3. Update Paid Expenses
-            # Note: We avoid deleting records that are linked to Long Pending to maintain history integrity
-            # We also ensure we don't accidentally wipe daily logs which are now in this table,
-            # but since we are about to re-insert them, we DO want to wipe them for this month.
             cursor.execute("DELETE FROM paid_expenses WHERE month_id = %s AND is_long_pending = FALSE", (month_id,))
 
             # Insert standard paid expenses
@@ -492,18 +685,14 @@ class DatabaseController:
                     """, (str(item['id']), user_id, month_id, acc_id, cat_id, item['reason'], item['amount'], item['date'], notes))
 
             # 4. Update Personal Expenses (Insert as daily_log entries in paid_expenses)
-            # No separate delete needed as step 3 deleted all non-long-pending for the month
             for item in data.get('personalExpenses', []):
                 acc_id = account_map.get(item.get('account'), account_map.get('Cash'))
-                # Handle Category for Daily Logs
-                cat_name = item.get('category', 'Personal') # Default if missing
+                cat_name = item.get('category', 'Personal')
                 cat_id = category_map.get(cat_name)
-                # If category missing in map, maybe create or default? For now, skip or default.
-                # Since we migrated "Personal", we hope it's there.
                 if not cat_id and 'Personal' in category_map:
-                     cat_id = category_map['Personal']
+                    cat_id = category_map['Personal']
 
-                if acc_id:
+                if acc_id and cat_id:
                     date_val = item.get('date') or datetime.now().strftime('%Y-%m-%d')
                     cursor.execute("""
                         INSERT INTO paid_expenses
@@ -526,12 +715,17 @@ class DatabaseController:
                 cursor.execute("INSERT INTO notes (id, user_id, month_id, title, content, note_date) VALUES (%s, %s, %s, %s, %s, %s)",
                              (str(item['id']), user_id, month_id, item['title'], item['content'], item['date']))
 
+            cursor.execute("UPDATE months SET updated_at = CURRENT_TIMESTAMP WHERE id = %s", (month_id,))
+            cursor.execute("SELECT updated_at FROM months WHERE id = %s", (month_id,))
+            new_row = cursor.fetchone()
+            new_version = new_row['updated_at'].isoformat() if new_row and new_row.get('updated_at') else ''
+
             conn.commit()
-            return True
+            return True, None, new_version
         except Error as e:
             print(f"Error saving month data: {e}")
             conn.rollback()
-            return False
+            return False, 'db_error', None
         finally:
             conn.close()
 
@@ -622,9 +816,11 @@ class DatabaseController:
         if not conn: return False
         try:
             cursor = conn.cursor(dictionary=True)
-            # Find month_id and account_id
-            cursor.execute("SELECT id FROM months WHERE user_id = %s AND month_key = %s", (user_id, month_key))
+            # Find month_id and account_id (block if month is closed)
+            cursor.execute("SELECT id, is_closed FROM months WHERE user_id = %s AND month_key = %s", (user_id, month_key))
             m_row = cursor.fetchone()
+            if m_row and m_row.get('is_closed'):
+                return False
             cursor.execute("SELECT id FROM accounts WHERE user_id = %s AND account_name = %s", (user_id, account_name))
             a_row = cursor.fetchone()
 
@@ -638,6 +834,39 @@ class DatabaseController:
         finally:
             conn.close()
 
+    def get_long_pending_payments(self, user_id, long_pending_id=None):
+        """Returns partial payment installment history for one or all long-pending debts."""
+        conn = self.get_connection()
+        if not conn:
+            return []
+        try:
+            cursor = conn.cursor(dictionary=True)
+            sql = """
+                SELECT lpp.id, lpp.long_pending_id, lp.reason AS debt_reason,
+                       lpp.amount, lpp.payment_mode, lpp.payment_date,
+                       lpp.linked_expense_id, a.account_name AS account,
+                       m.month_key
+                FROM long_pending_payments lpp
+                JOIN long_pending lp ON lpp.long_pending_id = lp.id
+                JOIN accounts a ON lpp.account_id = a.id
+                JOIN months m ON lpp.month_id = m.id
+                WHERE lpp.user_id = %s
+            """
+            params = [user_id]
+            if long_pending_id:
+                sql += " AND lpp.long_pending_id = %s"
+                params.append(str(long_pending_id))
+            sql += " ORDER BY lpp.payment_date DESC, lpp.id DESC"
+            cursor.execute(sql, tuple(params))
+            rows = cursor.fetchall()
+            for r in rows:
+                r['amount'] = float(r['amount'])
+                if r.get('payment_date'):
+                    r['payment_date'] = r['payment_date'].strftime('%Y-%m-%d')
+            return rows
+        finally:
+            conn.close()
+
     def delete_expense(self, user_id, month_key, expense_id):
         """
         Deletes an expense. If the expense was a long-pending payment, it
@@ -648,19 +877,29 @@ class DatabaseController:
         try:
             cursor = conn.cursor(dictionary=True)
 
-            # Fetch the expense to check if it's long pending
-            cursor.execute("SELECT * FROM paid_expenses WHERE user_id = %s AND id = %s", (user_id, expense_id))
+            # Fetch the expense + month lock status
+            cursor.execute(
+                "SELECT pe.*, m.is_closed FROM paid_expenses pe "
+                "JOIN months m ON pe.month_id = m.id "
+                "WHERE pe.user_id = %s AND pe.id = %s",
+                (user_id, expense_id),
+            )
             expense = cursor.fetchone()
 
-            if not expense: return False
+            if not expense or expense.get('is_closed'):
+                return False
 
             if expense['is_long_pending'] and expense['linked_long_pending_id']:
                 # Reverse the payment on long_pending item
                 cursor.execute("""
                     UPDATE long_pending
-                    SET paid_amount = paid_amount - %s, status = 'active'
+                    SET paid_amount = GREATEST(0, paid_amount - %s), status = 'active', completed_date = NULL
                     WHERE id = %s
                 """, (expense['amount'], expense['linked_long_pending_id']))
+                cursor.execute(
+                    "DELETE FROM long_pending_payments WHERE linked_expense_id = %s AND user_id = %s",
+                    (expense_id, user_id),
+                )
 
             # If this expense was created via a fund transfer, also delete linked income entry
             if expense['notes'] and expense['notes'].startswith('__transfer__:'):
@@ -668,7 +907,6 @@ class DatabaseController:
                 cursor.execute("DELETE FROM income WHERE month_id = %s AND notes = %s",
                                (expense['month_id'], f'__transfer__:{transfer_id}'))
 
-            # Delete from paid_expenses (history entries in long_pending_payments will cascade or stay depending on DB choice)
             cursor.execute("DELETE FROM paid_expenses WHERE id = %s", (expense_id,))
 
             conn.commit()
@@ -1206,5 +1444,438 @@ class DatabaseController:
             conn.commit()
         except Exception as e:
             print(f"Error writing audit log: {e}")
+        finally:
+            conn.close()
+
+    def get_audit_logs(self, user_id, limit=50):
+        """Retrieves recent audit log entries for a user."""
+        conn = self.get_connection()
+        if not conn:
+            return []
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(
+                "SELECT id, table_name, record_id, action, new_values, origin, created_at "
+                "FROM audit_log WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT %s",
+                (user_id, int(limit)),
+            )
+            rows = cursor.fetchall()
+            for r in rows:
+                if r.get('created_at'):
+                    r['created_at'] = r['created_at'].strftime('%Y-%m-%d %H:%M:%S')
+                if isinstance(r.get('new_values'), str):
+                    try:
+                        r['new_values'] = json.loads(r['new_values'])
+                    except Exception:
+                        pass
+            return rows
+        finally:
+            conn.close()
+
+    # --- Multi-Month Analytics ---
+
+    def get_multi_month_analytics(self, user_id, months_limit=12):
+        """Computes multi-month income, spending, savings rate, and MoM deltas."""
+        conn = self.get_connection()
+        if not conn:
+            return {"months": [], "categories": [], "mom": {}}
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("""
+                SELECT
+                    m.id,
+                    m.month_key,
+                    m.is_closed,
+                    COALESCE((SELECT SUM(amount) FROM opening_balances WHERE month_id = m.id), 0) AS opening_balance,
+                    COALESCE((SELECT SUM(amount) FROM income WHERE month_id = m.id), 0) AS income,
+                    COALESCE((SELECT SUM(amount) FROM paid_expenses WHERE month_id = m.id AND (is_daily_log = FALSE OR is_daily_log IS NULL)), 0) AS paid_expenses,
+                    COALESCE((SELECT SUM(amount) FROM paid_expenses WHERE month_id = m.id AND is_daily_log = TRUE), 0) AS personal_expenses,
+                    COALESCE((SELECT SUM(amount) FROM pending_expenses WHERE month_id = m.id AND status = 'pending'), 0) AS pending_expenses
+                FROM months m
+                WHERE m.user_id = %s
+                ORDER BY m.month_key DESC
+                LIMIT %s
+            """, (user_id, int(months_limit)))
+            rows = list(reversed(cursor.fetchall()))
+            month_ids = [r['id'] for r in rows]
+
+            series = []
+            for r in rows:
+                opening = float(r['opening_balance'] or 0)
+                inc = float(r['income'] or 0)
+                paid = float(r['paid_expenses'] or 0)
+                pers = float(r['personal_expenses'] or 0)
+                total_exp = paid + pers
+                pend = float(r['pending_expenses'] or 0)
+                net_flow = inc - total_exp
+                closing = opening + inc - total_exp
+                savings_rate = round((net_flow / inc) * 100, 1) if inc > 0 else 0.0
+                series.append({
+                    "month_key": r['month_key'],
+                    "is_closed": bool(r.get('is_closed')),
+                    "opening_balance": round(opening, 2),
+                    "income": round(inc, 2),
+                    "paid_expenses": round(paid, 2),
+                    "personal_expenses": round(pers, 2),
+                    "total_expenses": round(total_exp, 2),
+                    "pending_expenses": round(pend, 2),
+                    "net_flow": round(net_flow, 2),
+                    "closing_balance": round(closing, 2),
+                    "savings_rate": savings_rate,
+                })
+
+            categories = []
+            if month_ids:
+                placeholders = ", ".join(["%s"] * len(month_ids))
+                cursor.execute(f"""
+                    SELECT c.category_name, COALESCE(SUM(pe.amount), 0) AS total, COUNT(*) AS tx_count
+                    FROM paid_expenses pe
+                    JOIN categories c ON pe.category_id = c.id
+                    WHERE pe.user_id = %s AND pe.month_id IN ({placeholders})
+                    GROUP BY c.category_name
+                    ORDER BY total DESC
+                    LIMIT 10
+                """, (user_id, *month_ids))
+                categories = [
+                    {
+                        "category": c['category_name'],
+                        "total": round(float(c['total'] or 0), 2),
+                        "count": int(c['tx_count'] or 0),
+                    }
+                    for c in cursor.fetchall()
+                ]
+
+            mom = {}
+            if len(series) >= 2:
+                curr = series[-1]
+                prev = series[-2]
+                exp_diff = curr['total_expenses'] - prev['total_expenses']
+                inc_diff = curr['income'] - prev['income']
+                exp_pct = round((exp_diff / prev['total_expenses']) * 100, 1) if prev['total_expenses'] > 0 else None
+                inc_pct = round((inc_diff / prev['income']) * 100, 1) if prev['income'] > 0 else None
+                mom = {
+                    "current_month": curr['month_key'],
+                    "previous_month": prev['month_key'],
+                    "expense_diff": round(exp_diff, 2),
+                    "expense_pct": exp_pct,
+                    "income_diff": round(inc_diff, 2),
+                    "income_pct": inc_pct,
+                    "current_savings_rate": curr['savings_rate'],
+                }
+            elif len(series) == 1:
+                mom = {
+                    "current_month": series[0]['month_key'],
+                    "previous_month": None,
+                    "current_savings_rate": series[0]['savings_rate'],
+                }
+
+            return {"months": series, "categories": categories, "mom": mom}
+        finally:
+            conn.close()
+
+    # --- Global Search & Autocomplete ---
+
+    def search_transactions(self, user_id, query='', category='', account='', date_from='', date_to='', min_amount=None, max_amount=None, tx_type='', limit=100):
+        """Searches across all months for expenses, income, pending items, and notes."""
+        conn = self.get_connection()
+        if not conn:
+            return []
+        try:
+            cursor = conn.cursor(dictionary=True)
+            results = []
+            q_like = f"%{query.strip()}%" if query and query.strip() else None
+
+            if tx_type in ('', 'paid', 'personal'):
+                sql = """
+                    SELECT pe.id, m.month_key, pe.reason AS title, pe.amount, pe.expense_date AS tx_date,
+                           c.category_name AS category, COALESCE(a.account_name, 'Cash') AS account,
+                           IF(pe.is_daily_log = TRUE, 'personal', 'paid') AS tx_type
+                    FROM paid_expenses pe
+                    JOIN months m ON pe.month_id = m.id
+                    JOIN categories c ON pe.category_id = c.id
+                    LEFT JOIN accounts a ON pe.account_id = a.id
+                    WHERE pe.user_id = %s
+                """
+                params = [user_id]
+                if tx_type == 'paid':
+                    sql += " AND (pe.is_daily_log = FALSE OR pe.is_daily_log IS NULL)"
+                elif tx_type == 'personal':
+                    sql += " AND pe.is_daily_log = TRUE"
+                if q_like:
+                    sql += " AND (pe.reason LIKE %s OR c.category_name LIKE %s OR COALESCE(pe.notes, '') LIKE %s)"
+                    params.extend([q_like, q_like, q_like])
+                if category:
+                    sql += " AND c.category_name = %s"
+                    params.append(category)
+                if account:
+                    sql += " AND a.account_name = %s"
+                    params.append(account)
+                if date_from:
+                    sql += " AND pe.expense_date >= %s"
+                    params.append(date_from)
+                if date_to:
+                    sql += " AND pe.expense_date <= %s"
+                    params.append(date_to)
+                if min_amount is not None:
+                    sql += " AND pe.amount >= %s"
+                    params.append(float(min_amount))
+                if max_amount is not None:
+                    sql += " AND pe.amount <= %s"
+                    params.append(float(max_amount))
+                sql += " ORDER BY pe.expense_date DESC LIMIT %s"
+                params.append(int(limit))
+                cursor.execute(sql, tuple(params))
+                for r in cursor.fetchall():
+                    r['amount'] = float(r['amount'])
+                    r['tx_date'] = r['tx_date'].strftime('%Y-%m-%d') if r.get('tx_date') else ''
+                    results.append(r)
+
+            if tx_type in ('', 'income') and not category:
+                sql = """
+                    SELECT i.id, m.month_key, i.source AS title, i.amount,
+                           COALESCE(i.income_date, STR_TO_DATE(CONCAT(m.month_key, '-01'), '%%Y-%%m-%%d')) AS tx_date,
+                           'Income' AS category, a.account_name AS account, 'income' AS tx_type
+                    FROM income i
+                    JOIN months m ON i.month_id = m.id
+                    JOIN accounts a ON i.account_id = a.id
+                    WHERE i.user_id = %s
+                """
+                params = [user_id]
+                if q_like:
+                    sql += " AND (i.source LIKE %s OR COALESCE(i.notes, '') LIKE %s)"
+                    params.extend([q_like, q_like])
+                if account:
+                    sql += " AND a.account_name = %s"
+                    params.append(account)
+                if min_amount is not None:
+                    sql += " AND i.amount >= %s"
+                    params.append(float(min_amount))
+                if max_amount is not None:
+                    sql += " AND i.amount <= %s"
+                    params.append(float(max_amount))
+                sql += " ORDER BY m.month_key DESC LIMIT %s"
+                params.append(int(limit))
+                cursor.execute(sql, tuple(params))
+                for r in cursor.fetchall():
+                    r['amount'] = float(r['amount'])
+                    r['tx_date'] = r['tx_date'].strftime('%Y-%m-%d') if hasattr(r.get('tx_date'), 'strftime') else str(r.get('tx_date') or '')
+                    results.append(r)
+
+            if tx_type in ('', 'pending') and not account:
+                sql = """
+                    SELECT p.id, m.month_key, p.reason AS title, p.amount,
+                           CONCAT(m.month_key, '-01') AS tx_date,
+                           c.category_name AS category, p.payment_mode AS account, 'pending' AS tx_type
+                    FROM pending_expenses p
+                    JOIN months m ON p.month_id = m.id
+                    JOIN categories c ON p.category_id = c.id
+                    WHERE p.user_id = %s AND p.status = 'pending'
+                """
+                params = [user_id]
+                if q_like:
+                    sql += " AND (p.reason LIKE %s OR c.category_name LIKE %s)"
+                    params.extend([q_like, q_like])
+                if category:
+                    sql += " AND c.category_name = %s"
+                    params.append(category)
+                if min_amount is not None:
+                    sql += " AND p.amount >= %s"
+                    params.append(float(min_amount))
+                if max_amount is not None:
+                    sql += " AND p.amount <= %s"
+                    params.append(float(max_amount))
+                sql += " ORDER BY m.month_key DESC LIMIT %s"
+                params.append(int(limit))
+                cursor.execute(sql, tuple(params))
+                for r in cursor.fetchall():
+                    r['amount'] = float(r['amount'])
+                    results.append(r)
+
+            if tx_type in ('', 'note') and not category and not account and min_amount is None and max_amount is None:
+                sql = """
+                    SELECT n.id, m.month_key, n.title, 0 AS amount, n.note_date AS tx_date,
+                           'Note' AS category, '' AS account, 'note' AS tx_type, n.content AS snippet
+                    FROM notes n
+                    JOIN months m ON n.month_id = m.id
+                    WHERE n.user_id = %s
+                """
+                params = [user_id]
+                if q_like:
+                    sql += " AND (n.title LIKE %s OR COALESCE(n.content, '') LIKE %s)"
+                    params.extend([q_like, q_like])
+                sql += " ORDER BY n.note_date DESC LIMIT %s"
+                params.append(int(limit))
+                cursor.execute(sql, tuple(params))
+                for r in cursor.fetchall():
+                    r['tx_date'] = r['tx_date'].strftime('%Y-%m-%d') if r.get('tx_date') else ''
+                    results.append(r)
+
+            results.sort(key=lambda x: (x.get('tx_date') or '', x.get('month_key') or ''), reverse=True)
+            return results[:int(limit)]
+        finally:
+            conn.close()
+
+    def get_reason_suggestions(self, user_id, limit=60):
+        """Returns recent distinct expense reasons and income sources for UI autocomplete."""
+        conn = self.get_connection()
+        if not conn:
+            return {"expenses": [], "income": []}
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT reason FROM paid_expenses WHERE user_id = %s "
+                "GROUP BY reason ORDER BY MAX(expense_date) DESC LIMIT %s",
+                (user_id, int(limit)),
+            )
+            expenses = [r[0] for r in cursor.fetchall() if r[0]]
+            cursor.execute(
+                "SELECT source FROM income WHERE user_id = %s "
+                "GROUP BY source ORDER BY MAX(created_at) DESC LIMIT %s",
+                (user_id, int(limit)),
+            )
+            income = [r[0] for r in cursor.fetchall() if r[0]]
+            return {"expenses": expenses, "income": income}
+        finally:
+            conn.close()
+
+    # --- Category Budgets ---
+
+    def get_budgets(self, user_id, month_key):
+        """Returns per-category budgets along with actual spent amounts for the given month."""
+        conn = self.get_connection()
+        if not conn:
+            return []
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(
+                "SELECT id FROM months WHERE user_id = %s AND month_key = %s",
+                (user_id, month_key),
+            )
+            m_row = cursor.fetchone()
+            month_id = m_row['id'] if m_row else None
+
+            spent_map = {}
+            if month_id is not None:
+                cursor.execute("""
+                    SELECT c.category_name, COALESCE(SUM(pe.amount), 0) AS spent
+                    FROM paid_expenses pe
+                    JOIN categories c ON pe.category_id = c.id
+                    WHERE pe.user_id = %s AND pe.month_id = %s
+                    GROUP BY c.category_name
+                """, (user_id, month_id))
+                spent_map = {r['category_name']: float(r['spent'] or 0) for r in cursor.fetchall()}
+
+            cursor.execute("""
+                SELECT category_name, budget_amount
+                FROM category_budgets
+                WHERE user_id = %s AND month_key = %s
+                ORDER BY category_name
+            """, (user_id, month_key))
+            budgets = []
+            for r in cursor.fetchall():
+                cat = r['category_name']
+                limit_amt = float(r['budget_amount'])
+                spent = spent_map.get(cat, 0.0)
+                pct = round((spent / limit_amt) * 100, 1) if limit_amt > 0 else 0.0
+                budgets.append({
+                    "category": cat,
+                    "budget_amount": round(limit_amt, 2),
+                    "spent_amount": round(spent, 2),
+                    "remaining_amount": round(limit_amt - spent, 2),
+                    "percent_used": pct,
+                })
+            return budgets
+        finally:
+            conn.close()
+
+    def set_budget(self, user_id, month_key, category_name, budget_amount):
+        """Creates or updates a category spending cap for a month."""
+        conn = self.get_connection()
+        if not conn:
+            return False
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO category_budgets (user_id, month_key, category_name, budget_amount)
+                VALUES (%s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE budget_amount = VALUES(budget_amount)
+            """, (user_id, month_key, category_name, float(budget_amount)))
+            conn.commit()
+            return True
+        except Error as e:
+            print(f"Error setting budget: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def delete_budget(self, user_id, month_key, category_name):
+        """Deletes a category spending cap for a month."""
+        conn = self.get_connection()
+        if not conn:
+            return False
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM category_budgets WHERE user_id = %s AND month_key = %s AND category_name = %s",
+                (user_id, month_key, category_name),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    # --- Chat History ---
+
+    def get_chat_history(self, user_id, limit=60):
+        """Returns recent persisted AI chat messages in chronological order."""
+        conn = self.get_connection()
+        if not conn:
+            return []
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("""
+                SELECT id, role, content, model_id, created_at
+                FROM chat_messages
+                WHERE user_id = %s
+                ORDER BY id DESC
+                LIMIT %s
+            """, (user_id, int(limit)))
+            rows = list(reversed(cursor.fetchall()))
+            for r in rows:
+                if r.get('created_at'):
+                    r['created_at'] = r['created_at'].strftime('%Y-%m-%d %H:%M:%S')
+            return rows
+        finally:
+            conn.close()
+
+    def append_chat_message(self, user_id, role, content, model_id=None):
+        """Persists a chat message for a user."""
+        conn = self.get_connection()
+        if not conn:
+            return False
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO chat_messages (user_id, role, content, model_id) VALUES (%s, %s, %s, %s)",
+                (user_id, role, content, model_id),
+            )
+            conn.commit()
+            return True
+        except Error as e:
+            print(f"Error appending chat message: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def clear_chat_history(self, user_id):
+        """Deletes persisted AI chat messages for a user."""
+        conn = self.get_connection()
+        if not conn:
+            return False
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM chat_messages WHERE user_id = %s", (user_id,))
+            conn.commit()
+            return True
         finally:
             conn.close()

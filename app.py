@@ -12,17 +12,53 @@ from flask_wtf.csrf import CSRFProtect, CSRFError
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from database_controller import DatabaseController
-from agent import create_agent, get_response, reset_agent
+from agent import (
+    AVAILABLE_MODELS,
+    MODEL_ID,
+    clear_user_history,
+    create_agent,
+    get_response,
+    get_response_with_meta,
+    iter_stream_response,
+    reset_agent,
+)
 import dotenv
 import os
 
-# Load environment variables from .env file
-dotenv.load_dotenv()
+# Load environment variables from .env file (independent of working directory)
+dotenv.load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 app = Flask(__name__)
 app.secret_key = os.getenv('FLASK_SECRET_KEY') or os.urandom(24).hex()
 
 # CSRF protection for all state-changing endpoints
 csrf = CSRFProtect(app)
+
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets = {}
+
+
+def _check_rate_limit(bucket: str, max_requests: int, window_seconds: int) -> bool:
+    """Sliding-window rate limiter; returns True if allowed, False if throttled."""
+    if app.config.get('DISABLE_RATE_LIMIT'):
+        return True
+    now = time.time()
+    cutoff = now - window_seconds
+    with _rate_limit_lock:
+        hits = [t for t in _rate_limit_buckets.get(bucket, []) if t > cutoff]
+        if len(hits) >= max_requests:
+            _rate_limit_buckets[bucket] = hits
+            return False
+        hits.append(now)
+        _rate_limit_buckets[bucket] = hits
+        return True
+
+
+@app.after_request
+def _add_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    return response
 
 @app.before_request
 def _make_session_permanent():
@@ -404,6 +440,8 @@ def forgot_password():
 
 @app.route('/api/forgot_password/send', methods=['POST'])
 def forgot_password_send_otp():
+    if not _check_rate_limit(f"fp_send:{request.remote_addr}", 5, 300):
+        return jsonify({"status": "error", "message": "Too many recovery requests. Please wait a few minutes."}), 429
     identifier = request.json.get('identifier')
     if not identifier:
         return jsonify({"status": "error", "message": "Email or Phone is required"}), 400
@@ -441,6 +479,8 @@ def forgot_password_send_otp():
 
 @app.route('/api/forgot_password/reset', methods=['POST'])
 def forgot_password_reset():
+    if not _check_rate_limit(f"fp_reset:{request.remote_addr}", 10, 300):
+        return jsonify({"status": "error", "message": "Too many attempts. Please wait a few minutes."}), 429
     data = request.json
     identifier = data.get('identifier')
     otp = data.get('otp')
@@ -475,6 +515,9 @@ def forgot_password_reset():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
+        if not _check_rate_limit(f"login:{request.remote_addr}", 15, 300):
+            flash('Too many login attempts. Please wait a few minutes and try again.')
+            return render_template('login.html'), 429
         identifier = request.form['username']
         password = request.form['password']
 
@@ -520,6 +563,7 @@ def register():
         reg_method = 'email' if '@' in identifier else 'phone'
 
         if db.create_user(user_id, name, password_hash, email, phone, reg_method):
+            db.seed_user_defaults(user_id)
             user = User(user_id, name, password_hash, email, phone, reg_method, is_admin=False)
             login_user(user, remember=True)
             session.permanent = True
@@ -548,25 +592,94 @@ def index():
 def chat_page():
     return render_template('chat.html', name=current_user.name, user=current_user)
 
+@app.route('/api/models', methods=['GET'])
+@login_required
+def get_models():
+    return jsonify({"models": AVAILABLE_MODELS, "default": MODEL_ID})
+
+@app.route('/api/chat/history', methods=['GET', 'DELETE'])
+@login_required
+def chat_history_api():
+    if request.method == 'DELETE':
+        db.clear_chat_history(current_user.id)
+        clear_user_history(current_user.id, mcp_server=mcp_server)
+        return jsonify({"status": "success"})
+    messages = db.get_chat_history(current_user.id, limit=60)
+    return jsonify({"messages": messages})
+
 @app.route('/api/chat', methods=['POST'])
 @login_required
 @csrf.exempt
 def chat_api():
     data = request.get_json(silent=True) or {}
     message = (data.get('message') or '').strip()
+    model_id = (data.get('model') or '').strip() or None
     if not message:
         return jsonify({"error": "Message is required"}), 400
 
     t0 = time.time()
     try:
-        reply = get_response(message, user_id=current_user.id, mcp_server=mcp_server, db=db)
+        db.append_chat_message(current_user.id, 'user', message, model_id=model_id)
+        res = get_response_with_meta(
+            message,
+            user_id=current_user.id,
+            mcp_server=mcp_server,
+            db=db,
+            model_id=model_id,
+        )
+        reply = res.get('reply', '')
+        db.append_chat_message(current_user.id, 'assistant', reply, model_id=res.get('model'))
         elapsed = time.time() - t0
-        app.logger.info(f"Chat OK user={current_user.id} elapsed={elapsed:.1f}s len={len(reply)}")
-        return jsonify({"reply": reply})
+        app.logger.info(f"Chat OK user={current_user.id} elapsed={elapsed:.1f}s len={len(reply)} mutated={res.get('mutated')}")
+        return jsonify({
+            "reply": reply,
+            "mutated": bool(res.get("mutated")),
+            "tools_used": res.get("tools_used", []),
+            "model": res.get("model"),
+        })
     except Exception as e:
         elapsed = time.time() - t0
         app.logger.error(f"Chat ERROR user={current_user.id} elapsed={elapsed:.1f}s: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
+
+@app.route('/api/chat/stream', methods=['POST'])
+@login_required
+@csrf.exempt
+def chat_stream_api():
+    data = request.get_json(silent=True) or {}
+    message = (data.get('message') or '').strip()
+    model_id = (data.get('model') or '').strip() or None
+    if not message:
+        return jsonify({"error": "Message is required"}), 400
+
+    user_id = current_user.id
+    db.append_chat_message(user_id, 'user', message, model_id=model_id)
+
+    def generate():
+        final_reply = ""
+        used_model = model_id
+        try:
+            for ev in iter_stream_response(
+                message,
+                user_id=user_id,
+                mcp_server=mcp_server,
+                db=db,
+                model_id=model_id,
+            ):
+                if ev.get("type") == "done":
+                    final_reply = ev.get("reply") or ""
+                    used_model = ev.get("model") or used_model
+                    if final_reply:
+                        db.append_chat_message(user_id, 'assistant', final_reply, model_id=used_model)
+                yield f"data: {json.dumps(ev)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+
+    response = Response(generate(), mimetype='text/event-stream')
+    response.headers['Cache-Control'] = 'no-cache'
+    response.headers['Connection'] = 'keep-alive'
+    response.headers['X-Accel-Buffering'] = 'no'
+    return response
 
 # ─────────────────────────────────────────────────────
 
@@ -685,20 +798,33 @@ def get_month_data(month_id):
 @app.route('/api/save', methods=['POST'])
 @login_required
 def save_month_data():
-    req = request.json
+    req = request.json or {}
     month_id = req.get('id')
     month_data = req.get('data')
+    expected_version = req.get('version')
 
-    if db.save_month_data(current_user.id, month_id, month_data):
-        return jsonify({"status": "success"})
+    if not month_id or not isinstance(month_data, dict):
+        return jsonify({"status": "error", "message": "Invalid month payload"}), 400
+
+    ok, err_code, new_version = db.save_month_data_checked(
+        current_user.id, month_id, month_data, expected_version=expected_version
+    )
+    if ok:
+        db.log_audit(current_user.id, 'UPDATE', 'months', str(month_id), {'action': 'save_month'}, origin='web')
+        return jsonify({"status": "success", "version": new_version})
+    if err_code == 'month_closed':
+        return jsonify({"status": "error", "code": "month_closed", "message": "This month is closed/locked. Reopen it before editing."}), 403
+    if err_code == 'version_conflict':
+        return jsonify({"status": "error", "code": "version_conflict", "message": "Data was modified in another tab or by the AI assistant. Reloading latest data.", "version": new_version}), 409
     return jsonify({"status": "error", "message": "Could not save month data"}), 500
 
 @app.route('/api/create_month', methods=['POST'])
 @login_required
 def create_month():
-    req = request.json
+    req = request.json or {}
     month_input = req.get('month_input') # Expected format: YYYY-MM
-    copy_pending = req.get('copy_pending', False)
+    copy_pending = bool(req.get('copy_pending', False))
+    carry_balances = bool(req.get('carry_balances', False))
 
     if not month_input:
         return jsonify({"status": "error", "message": "Month selection required"}), 400
@@ -715,22 +841,208 @@ def create_month():
     if new_month_id in existing_months:
          return jsonify({"status": "error", "message": f"Month {new_month_id} already exists"}), 400
 
-    db.create_month(current_user.id, new_month_id, copy_pending)
+    db.create_month(current_user.id, new_month_id, copy_pending, carry_balances=carry_balances)
     new_data = db.get_month_data(current_user.id, new_month_id)
 
     if new_data:
+        db.log_audit(current_user.id, 'INSERT', 'months', new_month_id, {'copy_pending': copy_pending, 'carry_balances': carry_balances}, origin='web')
         return jsonify({"status": "success", "data": new_data, "id": new_month_id})
     return jsonify({"status": "error", "message": "Could not create month"}), 500
 
 @app.route('/api/delete_month', methods=['POST'])
 @login_required
 def delete_month():
-    month_id = request.json.get('id')
+    month_id = (request.json or {}).get('id')
+    if not month_id:
+        return jsonify({"status": "error", "message": "Month ID required"}), 400
     if db.delete_month(current_user.id, month_id):
+        db.log_audit(current_user.id, 'DELETE', 'months', str(month_id), origin='web')
         return jsonify({"status": "success"})
     return jsonify({"status": "error", "message": "Could not delete month"}), 500
 
+@app.route('/api/month/<month_id>/close', methods=['POST'])
+@login_required
+def close_month(month_id):
+    if db.set_month_closed(current_user.id, month_id, True):
+        db.log_audit(current_user.id, 'UPDATE', 'months', month_id, {'is_closed': True}, origin='web')
+        return jsonify({"status": "success", "is_closed": True})
+    return jsonify({"status": "error", "message": "Month not found"}), 404
+
+@app.route('/api/month/<month_id>/reopen', methods=['POST'])
+@login_required
+def reopen_month(month_id):
+    if db.set_month_closed(current_user.id, month_id, False):
+        db.log_audit(current_user.id, 'UPDATE', 'months', month_id, {'is_closed': False}, origin='web')
+        return jsonify({"status": "success", "is_closed": False})
+    return jsonify({"status": "error", "message": "Month not found"}), 404
+
+@app.route('/api/month/<month_id>/export', methods=['GET'])
+@login_required
+def export_month_data(month_id):
+    fmt = (request.args.get('format') or 'csv').lower()
+    data = db.get_month_data(current_user.id, month_id)
+    if data is None:
+        return jsonify({"status": "error", "message": "Month not found"}), 404
+
+    if fmt == 'json':
+        payload = json.dumps({"month_id": month_id, **data}, indent=2)
+        return Response(
+            payload,
+            mimetype='application/json',
+            headers={'Content-Disposition': f'attachment; filename="MTracker_{month_id}.json"'},
+        )
+
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(['Type', 'Date', 'Description/Source', 'Category', 'Account', 'Amount', 'Mode/Notes'])
+    for acc, bal in (data.get('openingBalance') or {}).items():
+        writer.writerow(['Opening Balance', '', f'Opening ({acc})', '', acc, bal, ''])
+    for item in data.get('income') or []:
+        writer.writerow(['Income', '', item.get('source', ''), 'Income', item.get('account', 'Cash'), item.get('amount', 0), item.get('notes') or ''])
+    for item in data.get('paidExpenses') or []:
+        writer.writerow(['Paid Expense', item.get('date', ''), item.get('reason', ''), item.get('category', ''), item.get('account', 'Cash'), item.get('amount', 0), item.get('notes') or ''])
+    for item in data.get('personalExpenses') or []:
+        writer.writerow(['Daily Expense', item.get('date', ''), item.get('reason', ''), item.get('category', 'Personal'), item.get('account', 'Cash'), item.get('amount', 0), ''])
+    for item in data.get('pendingExpenses') or []:
+        writer.writerow(['Pending Budget', '', item.get('reason', ''), item.get('category', ''), '', item.get('amount', 0), item.get('mode', 'Online')])
+    for item in data.get('notes') or []:
+        writer.writerow(['Note', item.get('date', ''), item.get('title', ''), 'Note', '', 0, item.get('content', '')])
+
+    return Response(
+        out.getvalue(),
+        mimetype='text/csv',
+        headers={'Content-Disposition': f'attachment; filename="MTracker_{month_id}.csv"'},
+    )
+
 # --- CSV Import Logic ---
+
+def _parse_csv_content(raw_text: str, target_account: str = 'Cash') -> dict:
+    """Parse MTracker CSV sections into a normalized month_data dict."""
+    stream = io.StringIO(raw_text, newline=None)
+    rows = list(csv.reader(stream))
+    ts_prefix = str(int(time.time() * 1000))
+
+    paid_expenses = []
+    pending_expenses = []
+    personal_expenses = []
+    income = 0.0
+    opening_balance = 0.0
+    section = None
+
+    for i, row in enumerate(rows):
+        clean_row = [str(cell).strip() for cell in row]
+        first_cell = clean_row[0] if len(clean_row) > 0 else ""
+
+        if "TOTAL EXPENSE LIST" in first_cell or ("PAYMENT REASON" in first_cell and section is None):
+            section = 'paid'
+            continue
+        if "PENDING" in first_cell:
+            section = 'pending'
+            continue
+        if "Personal Expenses" in first_cell:
+            section = 'personal'
+            continue
+
+        for col_idx, cell in enumerate(clean_row):
+            if "INCOME IN CURRENT MONTH" in str(cell) and col_idx + 1 < len(clean_row):
+                try:
+                    income = float(clean_row[col_idx + 1].replace(',', ''))
+                except Exception:
+                    pass
+            if "AVAILABLE FROM PREVIOUS MONTH" in str(cell) and col_idx + 1 < len(clean_row):
+                try:
+                    opening_balance = float(clean_row[col_idx + 1].replace(',', ''))
+                except Exception:
+                    pass
+
+        if first_cell in ["PAYMENT REASON", "Type", ""]:
+            continue
+
+        try:
+            if section == 'paid':
+                if len(clean_row) >= 4 and clean_row[3]:
+                    amt = float(clean_row[3].replace(',', ''))
+                    if amt > 0:
+                        paid_expenses.append({
+                            "id": f"csv-{ts_prefix}-{i}",
+                            "reason": clean_row[0],
+                            "category": clean_row[1] or "Other",
+                            "date": clean_row[2] or datetime.now().strftime('%Y-%m-%d'),
+                            "amount": amt,
+                            "account": target_account,
+                            "mode": "Online",
+                        })
+            elif section == 'pending':
+                if len(clean_row) >= 4 and clean_row[3]:
+                    amt = float(clean_row[3].replace(',', ''))
+                    pending_expenses.append({
+                        "id": f"csv-pend-{ts_prefix}-{i}",
+                        "reason": clean_row[0],
+                        "category": clean_row[1] or "Other",
+                        "amount": amt,
+                        "mode": clean_row[2] or "Online",
+                    })
+            elif section == 'personal':
+                non_empty = [c for c in clean_row if c]
+                if len(non_empty) >= 2:
+                    try:
+                        amt = float(non_empty[-1].replace(',', ''))
+                        personal_expenses.append({
+                            "id": f"csv-pers-{ts_prefix}-{i}",
+                            "reason": non_empty[0],
+                            "date": datetime.now().strftime('%Y-%m-%d'),
+                            "amount": amt,
+                            "account": target_account,
+                            "category": "Personal",
+                        })
+                    except Exception:
+                        pass
+        except ValueError:
+            continue
+
+    income_list = []
+    if income > 0:
+        income_list.append({
+            'id': f'csv-inc-{ts_prefix}',
+            'source': 'CSV Import',
+            'amount': income,
+            'account': target_account,
+        })
+
+    return {
+        "income": income_list,
+        "openingBalance": {target_account: opening_balance} if opening_balance else {},
+        "paidExpenses": paid_expenses,
+        "pendingExpenses": pending_expenses,
+        "personalExpenses": personal_expenses,
+    }
+
+
+@app.route('/api/import/preview', methods=['POST'])
+@login_required
+def preview_csv_import():
+    if 'file' not in request.files:
+        return jsonify({"status": "error", "message": "No file part"}), 400
+    file = request.files['file']
+    target_account = request.form.get('account') or 'Cash'
+    try:
+        raw_text = file.stream.read().decode("utf-8-sig")
+    except Exception:
+        return jsonify({"status": "error", "message": "File must be valid UTF-8 CSV"}), 400
+
+    parsed = _parse_csv_content(raw_text, target_account=target_account)
+    return jsonify({
+        "status": "success",
+        "counts": {
+            "income": len(parsed["income"]),
+            "paidExpenses": len(parsed["paidExpenses"]),
+            "personalExpenses": len(parsed["personalExpenses"]),
+            "pendingExpenses": len(parsed["pendingExpenses"]),
+        },
+        "preview": parsed,
+    })
+
+
 @app.route('/api/import', methods=['POST'])
 @login_required
 def import_csv():
@@ -738,120 +1050,38 @@ def import_csv():
         return jsonify({"error": "No file part"}), 400
     file = request.files['file']
     month_id = request.form.get('month_id')
+    target_account = request.form.get('account') or 'Cash'
+    mode = (request.form.get('mode') or 'replace').lower()
 
     if not month_id:
         return jsonify({"error": "Month ID required"}), 400
 
-    stream = io.StringIO(file.stream.read().decode("UTF8"), newline=None)
-    csv_input = csv.reader(stream)
-    rows = list(csv_input)
+    raw_text = file.stream.read().decode("utf-8-sig")
+    month_data = _parse_csv_content(raw_text, target_account=target_account)
 
-    # Initialize data buckets
-    paid_expenses = []
-    pending_expenses = []
-    personal_expenses = []
-    income = 0
-    opening_balance = 0
+    if mode == 'merge':
+        existing = db.get_month_data(current_user.id, month_id) or {}
+        if existing.get('is_closed'):
+            return jsonify({"status": "error", "message": "Month is closed/locked"}), 403
+        merged_ob = dict(existing.get('openingBalance') or {})
+        for k, v in month_data.get('openingBalance', {}).items():
+            merged_ob[k] = merged_ob.get(k, 0) + v
+        month_data = {
+            "income": (existing.get('income') or []) + month_data["income"],
+            "openingBalance": merged_ob,
+            "paidExpenses": (existing.get('paidExpenses') or []) + month_data["paidExpenses"],
+            "pendingExpenses": (existing.get('pendingExpenses') or []) + month_data["pendingExpenses"],
+            "personalExpenses": (existing.get('personalExpenses') or []) + month_data["personalExpenses"],
+            "notes": existing.get('notes') or [],
+        }
 
-    # Parsing Flags & Section Headers
-    section = None # 'paid', 'pending', 'personal'
-
-    for i, row in enumerate(rows):
-        # normalize row for check
-        clean_row = [str(cell).strip() for cell in row]
-        first_cell = clean_row[0] if len(clean_row) > 0 else ""
-
-        # --- Detect Sections ---
-        if "TOTAL EXPENSE LIST" in first_cell or "PAYMENT REASON" in first_cell and section is None:
-            section = 'paid'
-            continue
-
-        if "PENDING" in first_cell:
-            section = 'pending'
-            continue
-
-        if "Personal Expenses" in first_cell:
-            section = 'personal'
-            continue
-
-        # --- Extract Header Info (Right Side of Sheet) ---
-        # Look for "INCOME IN CURRENT MONTH:" usually in column I or J (index 8 or 9)
-        for col_idx, cell in enumerate(clean_row):
-            if "INCOME IN CURRENT MONTH" in str(cell):
-                try:
-                    income = float(clean_row[col_idx+1].replace(',', ''))
-                except: pass
-            if "AVAILABLE FROM PREVIOUS MONTH" in str(cell):
-                try:
-                    opening_balance = float(clean_row[col_idx+1].replace(',', ''))
-                except: pass
-
-        # --- Parse Rows based on Section ---
-        # Skip header rows inside sections
-        if first_cell in ["PAYMENT REASON", "Type", ""]:
-            continue
-
-        try:
-            if section == 'paid':
-                # Format: Reason, Category, Date, Amount
-                if len(clean_row) >= 4 and clean_row[3]:
-                    amt = float(clean_row[3].replace(',', ''))
-                    if amt > 0:
-                        paid_expenses.append({
-                            "id": i,
-                            "reason": clean_row[0],
-                            "category": clean_row[1],
-                            "date": clean_row[2],
-                            "amount": amt,
-                            "mode": "Online" # Default
-                        })
-
-            elif section == 'pending':
-                # Format: Reason, Category, Mode, Amount
-                if len(clean_row) >= 4 and clean_row[3]:
-                    amt = float(clean_row[3].replace(',', ''))
-                    pending_expenses.append({
-                        "id": i,
-                        "reason": clean_row[0],
-                        "category": clean_row[1],
-                        "amount": amt,
-                        "mode": clean_row[2]
-                    })
-
-            elif section == 'personal':
-                # Format: Type/Reason, Date, Amount (Often in cols 6,7,8 or similar, dependent on sheet shift)
-                # Looking at your CSV, Personal table is often shifted right.
-                # Let's try to find numeric value in rightmost cols for this section
-                # Typically: Type (col 6/7), Date, Amount
-                # Simple heuristic: Find the non-empty cells
-                non_empty = [c for c in clean_row if c]
-                if len(non_empty) >= 2:
-                    # Assume last is amount, first is reason
-                    try:
-                        amt = float(non_empty[-1].replace(',', ''))
-                        reason = non_empty[0]
-                        personal_expenses.append({
-                            "id": i,
-                            "reason": reason,
-                            "date": "",
-                            "amount": amt
-                        })
-                    except: pass
-        except ValueError:
-            continue
-
-    # Merge into DB
-    month_data = {
-        "income": [{'id': 'csv-import', 'source': 'CSV Import', 'amount': income, 'account': 'Cash'}],
-        "openingBalance": {'Cash': opening_balance},
-        "paidExpenses": paid_expenses,
-        "pendingExpenses": pending_expenses,
-        "personalExpenses": personal_expenses
-    }
-
-    if db.sync_bulk_data(current_user.id, month_id, month_data):
-        return jsonify({"status": "success", "data": month_data})
-
+    ok, err_code, _ = db.save_month_data_checked(current_user.id, month_id, month_data)
+    if ok:
+        db.log_audit(current_user.id, 'INSERT', 'months', month_id, {'csv_import': True, 'mode': mode}, origin='web')
+        fresh = db.get_month_data(current_user.id, month_id) or month_data
+        return jsonify({"status": "success", "data": fresh})
+    if err_code == 'month_closed':
+        return jsonify({"status": "error", "message": "Month is closed/locked"}), 403
     return jsonify({"status": "error", "message": "Could not import CSV data"}), 500
 
 # --- Long Pending Payments (Global) ---
@@ -925,7 +1155,89 @@ def make_partial_payment(item_id):
     if db.make_partial_payment(current_user.id, item_id, month_id, payment_amount, account, mode):
         return jsonify({"status": "success"})
 
-    return jsonify({"status": "error", "message": "Could not process partial payment"}), 500
+    return jsonify({"status": "error", "message": "Could not process partial payment (ensure month is not closed and account is valid)"}), 500
+
+@app.route('/api/long_pending/<item_id>/payments', methods=['GET'])
+@login_required
+def get_long_pending_item_payments(item_id):
+    payments = db.get_long_pending_payments(current_user.id, None if item_id == 'all' else item_id)
+    return jsonify({"payments": payments})
+
+@app.route('/api/analytics', methods=['GET'])
+@login_required
+def get_analytics_api():
+    try:
+        months = int(request.args.get('months', 12))
+    except (TypeError, ValueError):
+        months = 12
+    months = max(1, min(months, 36))
+    return jsonify(db.get_multi_month_analytics(current_user.id, months_limit=months))
+
+@app.route('/api/search', methods=['GET'])
+@login_required
+def search_transactions_api():
+    q = request.args.get('q', '')
+    category = request.args.get('category', '')
+    account = request.args.get('account', '')
+    date_from = request.args.get('from', '')
+    date_to = request.args.get('to', '')
+    tx_type = request.args.get('type', '')
+    min_amt = request.args.get('min')
+    max_amt = request.args.get('max')
+    try:
+        min_val = float(min_amt) if min_amt not in (None, '') else None
+        max_val = float(max_amt) if max_amt not in (None, '') else None
+    except ValueError:
+        return jsonify({"status": "error", "message": "Invalid amount range"}), 400
+
+    results = db.search_transactions(
+        current_user.id,
+        query=q,
+        category=category,
+        account=account,
+        date_from=date_from,
+        date_to=date_to,
+        min_amount=min_val,
+        max_amount=max_val,
+        tx_type=tx_type,
+    )
+    return jsonify({"results": results, "count": len(results)})
+
+@app.route('/api/suggestions', methods=['GET'])
+@login_required
+def get_suggestions_api():
+    return jsonify(db.get_reason_suggestions(current_user.id))
+
+@app.route('/api/audit_log', methods=['GET'])
+@login_required
+def get_audit_log_api():
+    return jsonify({"logs": db.get_audit_logs(current_user.id, limit=60)})
+
+@app.route('/api/budgets/<month_id>', methods=['GET', 'POST'])
+@login_required
+def month_budgets_api(month_id):
+    if request.method == 'GET':
+        return jsonify({"month_key": month_id, "budgets": db.get_budgets(current_user.id, month_id)})
+
+    data = request.get_json(silent=True) or {}
+    category = (data.get('category') or '').strip()
+    try:
+        amount = float(data.get('amount', 0))
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "message": "Invalid budget amount"}), 400
+    if not category or amount <= 0:
+        return jsonify({"status": "error", "message": "Category and positive amount required"}), 400
+
+    if db.set_budget(current_user.id, month_id, category, amount):
+        return jsonify({"status": "success", "budgets": db.get_budgets(current_user.id, month_id)})
+    return jsonify({"status": "error", "message": "Could not save budget"}), 500
+
+@app.route('/api/budgets/<month_id>/<category>', methods=['DELETE'])
+@login_required
+def delete_month_budget_api(month_id, category):
+    if db.delete_budget(current_user.id, month_id, category):
+        return jsonify({"status": "success", "budgets": db.get_budgets(current_user.id, month_id)})
+    return jsonify({"status": "error", "message": "Budget not found"}), 404
 
 @app.route('/api/month/<month_id>/expense/<expense_id>', methods=['DELETE'])
 @login_required
@@ -995,6 +1307,8 @@ def pin_set():
 @app.route('/api/pin/verify', methods=['POST'])
 @login_required
 def pin_verify():
+    if not _check_rate_limit(f"pin_verify:{current_user.id}", 12, 300):
+        return jsonify({"status": "error", "message": "Too many PIN attempts. Please wait a few minutes."}), 429
     data = request.get_json(silent=True) or {}
     pin = str(data.get('pin', ''))
     if not current_user.pin_hash:
@@ -1042,9 +1356,14 @@ def profile():
             if 'profile_pic' in request.files:
                 file = request.files['profile_pic']
                 if file and file.filename != '':
+                    ext = os.path.splitext(file.filename)[1].lower().lstrip('.')
+                    if ext not in {'png', 'jpg', 'jpeg', 'webp', 'gif'}:
+                        flash('Invalid image type. Please upload PNG, JPG, WEBP, or GIF.', 'danger')
+                        return redirect(url_for('profile'))
                     filename = secure_filename(f"{current_user.id}_{file.filename}")
                     rel_path = os.path.join('uploads', 'profile_pics', filename)
                     full_path = os.path.join(app.root_path, 'static', rel_path)
+                    os.makedirs(os.path.dirname(full_path), exist_ok=True)
                     file.save(full_path)
                     db.update_user(current_user.id, profile_pic_path=os.path.join('static', rel_path).replace('\\', '/'))
 
@@ -1549,6 +1868,16 @@ def mcp_messages():
         return jsonify(responses)
 
 
+@app.route('/manifest.json')
+def pwa_manifest():
+    return send_file(os.path.join(app.root_path, 'static', 'manifest.json'), mimetype='application/manifest+json')
+
+
+@app.route('/sw.js')
+def pwa_service_worker():
+    return send_file(os.path.join(app.root_path, 'static', 'sw.js'), mimetype='application/javascript')
+
+
 @app.route('/help')
 def help_page():
     """Public help/documentation page (available to guests and signed-in users)."""
@@ -1666,6 +1995,8 @@ def mcp_revoke_token(pat_id):
 @app.route('/api/send_otp', methods=['POST'])
 @login_required
 def send_otp():
+    if not _check_rate_limit(f"send_otp:{current_user.id}", 5, 300):
+        return jsonify({"status": "error", "message": "Too many OTP requests. Please wait a few minutes."}), 429
     new_identifier = request.json.get('identifier')
 
     # If a new identifier is provided, check if it's already in use
@@ -1711,6 +2042,8 @@ def send_otp():
 @app.route('/api/verify_otp', methods=['POST'])
 @login_required
 def verify_otp():
+    if not _check_rate_limit(f"verify_otp:{current_user.id}", 10, 300):
+        return jsonify({"status": "error", "message": "Too many OTP attempts. Please wait a few minutes."}), 429
     user_otp = request.json.get('otp')
     if not user_otp:
         return jsonify({"status": "error", "message": "OTP is required"}), 400

@@ -6,4 +6,5 @@ __pycache__/
 venv/
 logs/
 backups/
+static/uploads/
 .vscode/

@@ -42,8 +42,8 @@ The Pydantic AI agent (`agent.py`) exposes the same 16 tools as the MCP server v
 - `manage_pending` — `add` / `list` (RO) / `delete`
 - `manage_accounts` — `list` (RO) / `add` / `update` (rename) / `set_opening_balance`
 - `manage_categories` — `list` (RO) / `add` / `update` (rename)
-- `manage_debts` — `list` (RO) / `add` / `update` / `delete` / `pay` (partial payment → expense)
-- `manage_months` — `list` (RO) / `create` (optional `copy_pending`) / `delete` (explicit `month_key` required)
+- `manage_debts` — `list` / `history` (RO) / `add` / `update` / `delete` / `pay` (partial payment → expense)
+- `manage_months` — `list` (RO) / `create` (optional `copy_pending`, `carry_balances`) / `close` / `reopen` / `delete` (explicit `month_key` required)
 - `manage_notes` — `add` / `list` (RO) / `delete`
 - `manage_profile` — `get` (RO) / `update` (name, currency, default account NAME or ID)
 - `manage_tokens` — `list` (RO) / `revoke` (creation is web-UI-only)
@@ -68,8 +68,8 @@ The Pydantic AI agent (`agent.py`) exposes the same 16 tools as the MCP server v
 ## Database (database_controller.py)
 
 - MySQL-backed with stored procedures: `sp_create_month`, `sp_pay_long_pending`
-- Key tables: `users`, `accounts`, `categories`, `months`, `opening_balances`, `income`, `paid_expenses`, `pending_expenses`, `long_pending`, `notes`
-- **Full-state sync**: `save_month_data()` replaces all transaction data for a month — do not partially modify returned dicts
+- Key tables: `users`, `accounts`, `categories`, `months`, `opening_balances`, `income`, `paid_expenses`, `pending_expenses`, `long_pending`, `long_pending_payments`, `notes`, `category_budgets`, `chat_messages`
+- **Full-state sync & concurrency**: `save_month_data_checked()` enforces closed-month lock (`month_closed`) and optimistic version checks (`version_conflict`) using `SELECT ... FOR UPDATE`; `save_month_data()` remains a bool wrapper
 - **Partial payments**: Use `make_partial_payment()` (wraps `sp_pay_long_pending`) — updates remaining balance + creates linked expense
 - **Expense deletion**: `delete_expense()` cascades: reverses long-pending payments, removes transfer-linked income
 - **PAT ops**: `create_pat`, `validate_pat`, `list_pats`, `revoke_pat` (in `database_controller.py:804-891`)
