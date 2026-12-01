@@ -14,7 +14,8 @@ Programmatic usage (from Flask):
     reply = get_response("Hello", user_id="...", mcp_server=mcp_server)
 
 API keys are read from environment variables:
-  NVIDIA_API_KEY
+  GOOGLE_API_KEY (or GEMINI_API_KEY) — required for Google Gemini models (default)
+  NVIDIA_API_KEY — optional, for secondary NVIDIA NIM models
 """
 
 import asyncio
@@ -42,23 +43,30 @@ from pydantic_ai.messages import (
     TextPartDelta,
     UserPromptPart,
 )
+from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.tools import Tool
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 
-MODEL_ID = "google/diffusiongemma-26b-a4b-it"
+MODEL_ID = "gemini-3.5-flash-lite"
 
 AVAILABLE_MODELS = [
-    {"id": "google/diffusiongemma-26b-a4b-it", "label": "DiffusionGemma 26B (Default)"},
-    {"id": "meta/llama-3.3-70b-instruct", "label": "Llama 3.3 70B Instruct"},
-    {"id": "qwen/qwen2.5-72b-instruct", "label": "Qwen 2.5 72B Instruct"},
-    {"id": "deepseek-ai/deepseek-v3.1", "label": "DeepSeek V3.1"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Default · Fast)", "provider": "google"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Balanced)", "provider": "google"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash", "provider": "google"},
+    {"id": "gemini-4-argon", "label": "Gemini 4 Argon (Reasoning)", "provider": "google"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Frontier)", "provider": "google"},
+    {"id": "meta/llama-3.3-70b-instruct", "label": "Llama 3.3 70B Instruct (NVIDIA)", "provider": "nvidia"},
+    {"id": "qwen/qwen2.5-72b-instruct", "label": "Qwen 2.5 72B Instruct (NVIDIA)", "provider": "nvidia"},
+    {"id": "deepseek-ai/deepseek-v3.1", "label": "DeepSeek V3.1 (NVIDIA)", "provider": "nvidia"},
 ]
 
-_ALLOWED_MODEL_IDS = {m["id"] for m in AVAILABLE_MODELS}
+_MODEL_PROVIDERS = {m["id"]: m["provider"] for m in AVAILABLE_MODELS}
+_ALLOWED_MODEL_IDS = set(_MODEL_PROVIDERS.keys())
 
 # The in-process agent always operates with full permissions for its user.
 # Read-only enforcement applies only to over-the-wire PAT tokens.
@@ -94,15 +102,85 @@ def resolve_model_id(model_id: str | None) -> str:
     return MODEL_ID
 
 
-def _make_model(model_id: str | None = None):
-    """Return the pydantic-ai Model for the requested NVIDIA-hosted model."""
-    key = os.environ.get("NVIDIA_API_KEY")
+def _make_model(model_id: str | None = None, *, timeout: float = 40.0, return_cleanup: bool = False):
+    """Return a loop-fresh pydantic-ai Model for the requested Google Gemini or NVIDIA NIM model."""
+    chosen = resolve_model_id(model_id)
+    provider_name = _MODEL_PROVIDERS.get(chosen, "google")
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0))
+
+    if provider_name == "google":
+        key = (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip()
+        if not key:
+            raise ValueError(
+                "GOOGLE_API_KEY (or GEMINI_API_KEY) is not set. "
+                "Please set it in your .env file or environment."
+            )
+        provider = GoogleProvider(api_key=key, http_client=http_client)
+        model = GoogleModel(chosen, provider=provider)
+
+        async def _cleanup():
+            try:
+                aio_client = getattr(getattr(provider, "client", None), "aio", None)
+                if aio_client is not None and hasattr(aio_client, "aclose"):
+                    await aio_client.aclose()
+            except Exception:
+                pass
+            try:
+                await http_client.aclose()
+            except Exception:
+                pass
+
+        return (model, _cleanup) if return_cleanup else model
+
+    key = (os.environ.get("NVIDIA_API_KEY") or "").strip()
     if not key:
         raise ValueError("NVIDIA_API_KEY is not set. Please set it in your .env file or environment.")
-    chosen = resolve_model_id(model_id)
-    http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=30.0))
     provider = OpenAIProvider(base_url="https://integrate.api.nvidia.com/v1", api_key=key, http_client=http_client)
-    return OpenAIChatModel(chosen, provider=provider)
+    model = OpenAIChatModel(chosen, provider=provider)
+
+    async def _cleanup_nvidia():
+        try:
+            await http_client.aclose()
+        except Exception:
+            pass
+
+    return (model, _cleanup_nvidia) if return_cleanup else model
+
+
+def _candidate_models(primary_id: str) -> list[str]:
+    """Ordered model list starting with primary, then fast fallbacks whose API key is set."""
+    order = [
+        primary_id,
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "meta/llama-3.3-70b-instruct",
+    ]
+    has_google = bool((os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or "").strip())
+    has_nvidia = bool((os.environ.get("NVIDIA_API_KEY") or "").strip())
+    candidates: list[str] = []
+    for mid in order:
+        if mid in candidates or mid not in _MODEL_PROVIDERS:
+            continue
+        prov = _MODEL_PROVIDERS[mid]
+        if prov == "google" and not has_google:
+            continue
+        if prov == "nvidia" and not has_nvidia:
+            continue
+        candidates.append(mid)
+    return candidates or [primary_id]
+
+
+def _is_transient_model_error(exc: Exception) -> bool:
+    """Return True for transient capacity / quota / timeout errors safe to fail over on."""
+    status = getattr(exc, "status_code", None)
+    if status in (429, 502, 503, 504):
+        return True
+    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+        return True
+    msg = str(exc).lower()
+    markers = ("503", "429", "unavailable", "resource_exhausted", "high demand", "overloaded", "timed out", "timeout")
+    return any(m in msg for m in markers)
 
 
 # ─────────────────────────────────────────────────────────
@@ -405,25 +483,45 @@ def get_response_with_meta(
         user_id, mcp_server, db=db, model_id=model_id
     )
 
-    try:
-        result = agent.run_sync(
-            message,
-            message_history=history,
-            deps=deps,
-            instructions=instructions,
-            model_settings={"max_tokens": 2048},
-        )
-    except (IndexError, ValueError) as e:
-        raise RuntimeError(
-            f"Model returned an unexpected response ({type(e).__name__}: {e})."
-        ) from e
+    async def _execute() -> tuple[Any, str]:
+        candidates = _candidate_models(chosen_model)
+        last_exc: Exception | None = None
+        for idx, cand in enumerate(candidates):
+            deps.tools_used.clear()
+            deps.mutated = False
+            run_model, cleanup = _make_model(cand, timeout=40.0, return_cleanup=True)
+            try:
+                res = await agent.run(
+                    message,
+                    message_history=history,
+                    deps=deps,
+                    instructions=instructions,
+                    model=run_model,
+                    model_settings={"max_tokens": 2048},
+                )
+                return res, cand
+            except (IndexError, ValueError) as e:
+                raise RuntimeError(
+                    f"Model returned an unexpected response ({type(e).__name__}: {e})."
+                ) from e
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates) and _is_transient_model_error(exc):
+                    continue
+                raise
+            finally:
+                await cleanup()
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No candidate models available.")
 
+    result, used_model = asyncio.run(_execute())
     _set_user_history(mcp_server, user_id, result.all_messages())
     return {
         "reply": result.output,
         "mutated": deps.mutated,
         "tools_used": deps.tools_used,
-        "model": chosen_model,
+        "model": used_model,
     }
 
 
@@ -462,41 +560,60 @@ def iter_stream_response(
     _SENTINEL = object()
 
     async def _runner():
-        final_output = ""
+        candidates = _candidate_models(chosen_model)
         try:
             q.put({"type": "status", "message": "Thinking…"})
-            async with agent.run_stream_events(
-                message,
-                message_history=history,
-                deps=deps,
-                instructions=instructions,
-                model_settings={"max_tokens": 2048},
-            ) as stream:
-                async for event in stream:
-                    if isinstance(event, FunctionToolCallEvent):
-                        tool_name = getattr(event.part, "tool_name", "tool")
-                        q.put({
-                            "type": "tool",
-                            "name": tool_name,
-                            "message": f"Using {tool_name}…",
-                        })
-                    elif isinstance(event, PartStartEvent):
-                        if isinstance(event.part, TextPart) and event.part.content:
-                            q.put({"type": "delta", "text": event.part.content})
-                    elif isinstance(event, PartDeltaEvent):
-                        if isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
-                            q.put({"type": "delta", "text": event.delta.content_delta})
-                    elif isinstance(event, AgentRunResultEvent):
-                        final_output = str(event.result.output or "")
-                        _set_user_history(mcp_server, user_id, event.result.all_messages())
+            for idx, cand in enumerate(candidates):
+                deps.tools_used.clear()
+                deps.mutated = False
+                final_output = ""
+                emitted_output = False
+                run_model, cleanup = _make_model(cand, timeout=40.0, return_cleanup=True)
+                try:
+                    async with agent.run_stream_events(
+                        message,
+                        message_history=history,
+                        deps=deps,
+                        instructions=instructions,
+                        model=run_model,
+                        model_settings={"max_tokens": 2048},
+                    ) as stream:
+                        async for event in stream:
+                            if isinstance(event, FunctionToolCallEvent):
+                                tool_name = getattr(event.part, "tool_name", "tool")
+                                q.put({
+                                    "type": "tool",
+                                    "name": tool_name,
+                                    "message": f"Using {tool_name}…",
+                                })
+                            elif isinstance(event, PartStartEvent):
+                                if isinstance(event.part, TextPart) and event.part.content:
+                                    emitted_output = True
+                                    q.put({"type": "delta", "text": event.part.content})
+                            elif isinstance(event, PartDeltaEvent):
+                                if isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                                    emitted_output = True
+                                    q.put({"type": "delta", "text": event.delta.content_delta})
+                            elif isinstance(event, AgentRunResultEvent):
+                                final_output = str(event.result.output or "")
+                                _set_user_history(mcp_server, user_id, event.result.all_messages())
 
-            q.put({
-                "type": "done",
-                "reply": final_output,
-                "mutated": deps.mutated,
-                "tools_used": deps.tools_used,
-                "model": chosen_model,
-            })
+                    q.put({
+                        "type": "done",
+                        "reply": final_output,
+                        "mutated": deps.mutated,
+                        "tools_used": deps.tools_used,
+                        "model": cand,
+                    })
+                    return
+                except Exception as exc:
+                    if not emitted_output and idx + 1 < len(candidates) and _is_transient_model_error(exc):
+                        next_cand = candidates[idx + 1]
+                        q.put({"type": "status", "message": f"Model busy, switching to {next_cand}…"})
+                        continue
+                    raise
+                finally:
+                    await cleanup()
         except Exception as exc:
             q.put({"type": "error", "error": str(exc)})
         finally:

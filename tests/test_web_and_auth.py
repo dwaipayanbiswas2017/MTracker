@@ -155,19 +155,19 @@ def test_chat_endpoints_with_mocked_agent(auth_client, monkeypatch):
             'reply': f'Mock reply to: {message}',
             'mutated': True,
             'tools_used': ['manage_expenses'],
-            'model': model_id or 'google/diffusiongemma-26b-a4b-it',
+            'model': model_id or 'gemini-3.5-flash-lite',
         }
 
     def fake_iter_stream(message, *, user_id, mcp_server=None, db=None, model_id=None):
         yield {'type': 'tool', 'name': 'get_summary', 'message': 'Using get_summary…'}
         yield {'type': 'delta', 'text': 'Hello '}
         yield {'type': 'delta', 'text': 'world'}
-        yield {'type': 'done', 'reply': 'Hello world', 'mutated': False, 'tools_used': ['get_summary'], 'model': 'google/diffusiongemma-26b-a4b-it'}
+        yield {'type': 'done', 'reply': 'Hello world', 'mutated': False, 'tools_used': ['get_summary'], 'model': 'gemini-3.5-flash-lite'}
 
     monkeypatch.setattr(mtracker_app, 'get_response_with_meta', fake_get_response_with_meta)
     monkeypatch.setattr(mtracker_app, 'iter_stream_response', fake_iter_stream)
 
-    r1 = auth_client.post('/api/chat', headers=hdr, json={'message': 'Add coffee 50', 'model': 'google/diffusiongemma-26b-a4b-it'})
+    r1 = auth_client.post('/api/chat', headers=hdr, json={'message': 'Add coffee 50', 'model': 'gemini-3.5-flash-lite'})
     assert r1.status_code == 200
     d1 = r1.get_json()
     assert d1['mutated'] is True

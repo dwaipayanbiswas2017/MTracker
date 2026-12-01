@@ -106,14 +106,35 @@ def test_mcp_http_protocol_negotiation_and_scope(client, db, test_user):
 
 
 def test_agent_model_resolution_history_isolation_and_streaming(db, test_user, monkeypatch):
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.openai import OpenAIChatModel
+    import pytest
+
+    monkeypatch.setenv('GOOGLE_API_KEY', 'test-google-key')
+    mtracker_agent._agent_cache.clear()
+
     srv = MTrackerMCPServer(db)
     ag_wrap = mtracker_agent.create_agent(mcp_server=srv)
     assert isinstance(ag_wrap, dict) and 'agent' in ag_wrap
     ag = ag_wrap['agent']
+    assert isinstance(ag.model, GoogleModel)
 
-    # Model resolution
+    # Model resolution: Google Gemini models default + optional NVIDIA fallback
+    assert mtracker_agent.MODEL_ID == 'gemini-3.5-flash-lite'
+    assert mtracker_agent.resolve_model_id('gemini-4-argon') == 'gemini-4-argon'
     assert mtracker_agent.resolve_model_id('meta/llama-3.3-70b-instruct') == 'meta/llama-3.3-70b-instruct'
     assert mtracker_agent.resolve_model_id('unknown-model') == mtracker_agent.MODEL_ID
+
+    # NVIDIA secondary model uses OpenAIChatModel when key present
+    monkeypatch.setenv('NVIDIA_API_KEY', 'test-nvidia-key')
+    assert isinstance(mtracker_agent._make_model('meta/llama-3.3-70b-instruct'), OpenAIChatModel)
+
+    # Clear missing Google key error
+    monkeypatch.delenv('GOOGLE_API_KEY', raising=False)
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+    with pytest.raises(ValueError, match='GOOGLE_API_KEY'):
+        mtracker_agent._make_model('gemini-3.5-flash-lite')
+    monkeypatch.setenv('GOOGLE_API_KEY', 'test-google-key')
 
     # Tool list has 16 tools including manage_profile
     assert len(ag._function_toolset.tools) == 16
@@ -153,3 +174,37 @@ def test_agent_model_resolution_history_isolation_and_streaming(db, test_user, m
     done = [e for e in events if e['type'] == 'done'][-1]
     assert done['mutated'] is True
     assert done['reply'] == 'Added!'
+
+    # Second consecutive turn must not hit Event loop is closed + tests 503 failover
+    call_models = []
+
+    class _FailThenOkCtx:
+        def __init__(self, should_fail: bool):
+            self._fail = should_fail
+
+        async def __aenter__(self):
+            async def _gen():
+                if self._fail:
+                    raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+                yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='Recovered!'))
+                res = types.SimpleNamespace(output='Recovered!', all_messages=lambda: ['m2'])
+                yield AgentRunResultEvent(result=res)
+            return _gen()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    def fake_failover_stream(prompt, *, model=None, message_history=None, deps=None, instructions=None, model_settings=None, **kwargs):
+        mname = getattr(model, 'model_name', str(model))
+        call_models.append(mname)
+        return _FailThenOkCtx(should_fail=(len(call_models) == 1))
+
+    ag_h = mtracker_agent.create_agent(mcp_server=srv, model_id='gemini-4-hydrogen')['agent']
+    monkeypatch.setattr(ag_h, 'run_stream_events', fake_failover_stream)
+    events2 = list(mtracker_agent.iter_stream_response('hi again', user_id=test_user['id'], mcp_server=srv, db=db, model_id='gemini-4-hydrogen'))
+    assert len(call_models) == 2
+    assert call_models[0] == 'gemini-4-hydrogen'
+    assert call_models[1] == 'gemini-3.5-flash-lite'
+    done2 = [e for e in events2 if e['type'] == 'done'][-1]
+    assert done2['reply'] == 'Recovered!'
+    assert done2['model'] == 'gemini-3.5-flash-lite'

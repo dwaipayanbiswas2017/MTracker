@@ -134,7 +134,8 @@ Grouped by entity — each `manage_*` tool takes an `action` verb (only `action`
     user=your_db_user
     password=your_db_password
     database=mtracker
-    NVIDIA_API_KEY=your_nvidia_key_here
+    GOOGLE_API_KEY=your_gemini_api_key_here
+    NVIDIA_API_KEY=optional_nvidia_key_here
     FLASK_SECRET_KEY=your_random_secret_here
     ```
 
@@ -217,7 +218,7 @@ To ensure MTracker starts automatically on boot, a `systemd` service is provided
 ## Initial Configuration
     - Visit `https://mtracker.in` to register (or `http://localhost:5000` when running locally).
     - If you are an admin, configure SMTP settings in the Admin Panel to enable email features like OTP and Password Recovery.
-    - For the AI Assistant to work, set your NVIDIA AI API key in the `.env` file: `NVIDIA_API_KEY=your_key_here`.
+    - For the AI Assistant to work, set your Google Gemini API key in the `.env` file: `GOOGLE_API_KEY=your_key_here` (or `GEMINI_API_KEY=your_key_here`). Optionally add `NVIDIA_API_KEY` for secondary NVIDIA NIM models.
 
 ## Usage
 
